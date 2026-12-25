@@ -344,7 +344,6 @@ impl Inbound<'_> {
         }
         let browser = matches!(decision, Decision::Temporary(_));
         let root = self.inner.download_dir.lock().clone();
-        let mut space = super::Reservation::new(root.clone(), self.total).await?;
         let stage_path = root.join(format!(".landrop-partial-{id}"));
         fs::create_dir_all(&stage_path)
             .await
@@ -358,6 +357,9 @@ impl Inbound<'_> {
                 fresh
             }
         };
+        let committed: u64 = checkpoint.files.iter().map(|f| f.offset).sum();
+        let mut space =
+            super::Reservation::new(root.clone(), self.total.saturating_sub(committed)).await?;
         push(
             self.inner,
             Event::Accepted {

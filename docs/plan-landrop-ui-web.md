@@ -119,7 +119,7 @@
 
 用户已确认将以下内容加入后续实现计划：
 
-### Android 后台继续传输（0.3.2 已落地基础实现）
+### Android 后台继续传输（0.3.3 已落地基础实现）
 
 - Native Core owner 已由 Android 前台 TransferService 持有；Activity 只负责 UI 订阅。
 - 传输开始后创建低优先级常驻通知；服务在 Activity 进入后台后继续持有 Core、Socket 和可重放的应用私有发送缓存。
@@ -128,7 +128,7 @@
 - 服务异常退出时保存任务状态，明确显示“已中断”，不能把未完成文件标记为成功。
 - 后台传输需要单独验证 Android 12/14 的前台服务类型、通知权限、Doze 和 Wi-Fi 休眠行为。
 
-### 断点续传（0.3.2 已落地）
+### 断点续传（0.3.3 已落地）
 
 - 不修改现有首版消息的语义；已追加 ResumeRequest/ResumePlan/ResumeReject 消息和恢复状态单元测试。
 - 每个文件使用大小、修改时间、前缀哈希和已提交分块 bitmap 作为恢复条件；条件变化时必须从零开始，不能盲目拼接。
@@ -139,4 +139,5 @@
 - 发送端对磁盘/Android 缓存源在连接错误时指数退避重连，重新协商 manifest hash 和每个文件 offset，并从 offset seek；接收端只写入缺失分块，避免重复数据。
 - Android 在提交 SAF 清单后先缓存到应用私有目录，后台前台服务保持 Rust Core；因此 Activity 旋转、切后台和 Wi-Fi 短暂断开不会丢失可重放源。
 - 已用 Windows GNU 离线 loopback 测试覆盖：断开后自动重连、ResumePlan 返回 offset=3、跳过前三字节并最终 SHA/内容一致。Android APK 已离线编译与 lint，仍需用户在目标真机上验收 Doze/厂商后台策略。
+
 
