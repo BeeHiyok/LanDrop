@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/landrop-protocol","crates/landrop-core","crates/landrop-ffi","crates/landrop-web","apps/windows-egui"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.2.0"

@@ -1,0 +1,21 @@
+[package]
+name = "landrop-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+landrop-core = { path = "../landrop-core" }
+landrop-protocol = { path = "../landrop-protocol" }
+anyhow = "1"
+parking_lot = "0.12"
+tokio = { version = "1", features = ["sync"] }
+uuid = "1"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

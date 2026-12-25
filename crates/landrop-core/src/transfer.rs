@@ -1,0 +1,700 @@
+use super::{
+    clean_name,
+    files::{self, Manifest},
+    push, remember, Control, Decision, DiscoveredDevice, Event, Inner, Received, CHUNK_SIZE,
+    MAX_ACTIVE,
+};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use landrop_protocol::{decode, encode, FileEntry, Message, MAX_FRAME_SIZE};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    fs,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    sync::oneshot,
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
+const SMALL: usize = 4096;
+
+#[derive(Clone)]
+pub(super) enum Outcome {
+    Done,
+    Cancelled(String),
+    Rejected(String),
+}
+
+pub(super) fn finish(inner: &Inner, transfer_id: Uuid, result: Result<Outcome>) {
+    let mut active = inner.active.lock();
+    let cancelled = active
+        .remove(&transfer_id)
+        .is_some_and(|c| c.cancel.is_cancelled());
+    let event = match result {
+        Ok(Outcome::Done) => Event::Completed { transfer_id },
+        Ok(Outcome::Cancelled(message)) => Event::Cancelled {
+            transfer_id,
+            message,
+        },
+        Ok(Outcome::Rejected(message)) => Event::Rejected {
+            transfer_id,
+            message,
+        },
+        Err(_) if cancelled => Event::Cancelled {
+            transfer_id,
+            message: "本机已取消".into(),
+        },
+        Err(e) => Event::Failed {
+            transfer_id,
+            message: e.to_string(),
+        },
+    };
+    push(inner, event);
+}
+
+async fn read(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Message> {
+    let size = reader.read_u32().await.context("对方已断开连接")? as usize;
+    read_payload(reader, limit, size).await
+}
+
+async fn read_payload(
+    reader: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+    size: usize,
+) -> Result<Message> {
+    ensure!(
+        (4..=limit.min(MAX_FRAME_SIZE)).contains(&size),
+        "数据帧大小无效"
+    );
+    let mut payload = vec![0; size];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .context("接收数据中断")?;
+    decode(&payload).context("无法解析传输消息")
+}
+
+// The first byte may take as long as the human needs. Once a control frame
+// has actually started, a truncated length or payload is a network fault.
+async fn control_after_first(reader: &mut (impl AsyncRead + Unpin), first: u8) -> Result<Message> {
+    timeout(IO_TIMEOUT, async {
+        let mut header = [first, 0, 0, 0];
+        reader
+            .read_exact(&mut header[1..])
+            .await
+            .context("控制帧中断")?;
+        read_payload(reader, SMALL, u32::from_be_bytes(header) as usize).await
+    })
+    .await
+    .context("控制帧接收中断")?
+}
+async fn control(reader: &mut (impl AsyncRead + Unpin)) -> Result<Message> {
+    let first = reader.read_u8().await.context("对方已断开连接")?;
+    control_after_first(reader, first).await
+}
+
+fn prepare_tcp(stream: &TcpStream) -> Result<()> {
+    stream.set_nodelay(true)?;
+    // Probe a silently vanished Wi-Fi peer without imposing an application
+    // timeout on a live user or sending any new LAN protocol frames.
+    let ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(30));
+    #[cfg(any(
+        windows,
+        target_os = "android",
+        target_os = "linux",
+        target_os = "macos"
+    ))]
+    let ka = ka.with_interval(Duration::from_secs(10));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
+    Ok(())
+}
+
+async fn next(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Message> {
+    timeout(IO_TIMEOUT, read(reader, limit))
+        .await
+        .context("等待对方数据超时")?
+}
+async fn write(writer: &mut (impl AsyncWrite + Unpin), msg: &Message) -> Result<()> {
+    timeout(IO_TIMEOUT, writer.write_all(&encode(msg)?))
+        .await
+        .context("写入网络超时")?
+        .context("对方已断开连接")
+}
+async fn notify_cancel(writer: &mut (impl AsyncWrite + Unpin), id: Uuid, reason: &str) {
+    let _ = timeout(
+        Duration::from_secs(1),
+        write(
+            writer,
+            &Message::Cancel {
+                transfer_id: id,
+                reason: reason.into(),
+            },
+        ),
+    )
+    .await;
+}
+
+trait Channel: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Channel for T {}
+type Stream = Box<dyn Channel>;
+
+pub(super) async fn incoming(inner: &Inner, stream: TcpStream) -> Result<()> {
+    prepare_tcp(&stream)?;
+    let port = stream.local_addr()?.port();
+    incoming_stream(inner, Box::new(stream), port, false).await
+}
+
+async fn incoming_stream(inner: &Inner, mut stream: Stream, port: u16, local: bool) -> Result<()> {
+    ensure!(!inner.closed.is_cancelled(), "浏览器已断开");
+    let Message::Hello {
+        device_id, name, ..
+    } = next(&mut stream, SMALL).await?
+    else {
+        bail!("缺少设备信息")
+    };
+    ensure!(!device_id.is_nil() && device_id != inner.id, "设备标识无效");
+    write(
+        &mut stream,
+        &Message::Hello {
+            device_id: inner.id,
+            name: inner.name.clone(),
+            port,
+        },
+    )
+    .await?;
+    let Message::PairRequest { code } = next(&mut stream, SMALL).await? else {
+        bail!("缺少配对请求")
+    };
+    if !super::authorize(inner, device_id, &code, local) {
+        write(&mut stream, &Message::PairRejected).await?;
+        return Ok(());
+    }
+    write(&mut stream, &Message::PairAccepted).await?;
+    let Message::Offer {
+        transfer_id: id,
+        files,
+    } = next(&mut stream, files::MAX_MANIFEST_BYTES + 1024).await?
+    else {
+        bail!("未收到文件清单")
+    };
+    let total = match files::validate_manifest(&files) {
+        Ok(size) => size,
+        Err(e) => {
+            write(
+                &mut stream,
+                &Message::Reject {
+                    transfer_id: id,
+                    reason: "文件清单或路径无效".into(),
+                },
+            )
+            .await?;
+            return Err(e);
+        }
+    };
+    let (rx, cancel) = register(inner, id)?;
+    // Publish only after the decision channel exists. A very fast UI is valid.
+    push(
+        inner,
+        Event::IncomingTransfer {
+            transfer_id: id,
+            device_id,
+            device_name: clean_name(&name),
+            local,
+            files: files.clone(),
+        },
+    );
+    let job = Inbound {
+        inner,
+        id,
+        files,
+        total,
+        cancel,
+    };
+    let result = job.receive(&mut stream, rx).await;
+    if result.is_err() {
+        notify_cancel(&mut stream, id, "对方接收失败").await;
+    }
+    finish(inner, id, result);
+    Ok(())
+}
+
+fn register(inner: &Inner, id: Uuid) -> Result<(oneshot::Receiver<Decision>, CancellationToken)> {
+    let (tx, rx) = oneshot::channel();
+    let cancel = inner.closed.child_token();
+    let mut active = inner.active.lock();
+    ensure!(
+        !id.is_nil()
+            && !active.contains_key(&id)
+            && !inner.model.lock().contains(id)
+            && active.len() < MAX_ACTIVE,
+        "请求过多或传输编号重复"
+    );
+    active.insert(
+        id,
+        Control {
+            decision: Some(tx),
+            cancel: cancel.clone(),
+        },
+    );
+    Ok((rx, cancel))
+}
+
+struct Inbound<'a> {
+    inner: &'a Inner,
+    id: Uuid,
+    files: Vec<FileEntry>,
+    total: u64,
+    cancel: CancellationToken,
+}
+
+impl Inbound<'_> {
+    async fn receive(
+        self,
+        stream: &mut Stream,
+        decision: oneshot::Receiver<Decision>,
+    ) -> Result<Outcome> {
+        let id = self.id;
+        let decision = tokio::select! {
+            biased;
+            _=self.cancel.cancelled()=> {
+                notify_cancel(stream,id,"接收端已取消").await;
+                return Ok(Outcome::Cancelled("已取消接收".into()));
+            }
+            // Never drop a partially read Cancel when the UI responds at
+            // the same time: a single-byte read is cancellation-safe.
+            first=stream.read_u8()=> {
+                let first = first.context("对方已断开连接")?;
+                return tokio::select! {
+                    biased;
+                    _=self.cancel.cancelled()=>Ok(Outcome::Cancelled("已取消接收".into())),
+                    msg=control_after_first(stream,first)=>remote_outcome(msg?,id)
+                };
+            }
+            // Human decisions have no deadline. Cancellation and peer EOF still win.
+            result=decision=>result.context("接收请求已关闭")?,
+        };
+        if matches!(decision, Decision::Reject) {
+            write(
+                stream,
+                &Message::Reject {
+                    transfer_id: id,
+                    reason: "对方拒绝了传输".into(),
+                },
+            )
+            .await?;
+            return Ok(Outcome::Rejected("已拒绝接收".into()));
+        }
+        let browser = matches!(decision, Decision::Temporary(_));
+        let root = self.inner.download_dir.lock().clone();
+        let mut space = super::Reservation::new(root.clone(), self.total).await?;
+        let directory = tempfile::Builder::new()
+            .prefix(".landrop-in-")
+            .tempdir_in(&root)
+            .context("无法创建接收缓存")?;
+        push(
+            self.inner,
+            Event::Accepted {
+                transfer_id: id,
+                browser,
+            },
+        );
+        let result: Result<Outcome> = tokio::select! {
+            biased;
+            _=self.cancel.cancelled()=>{
+                notify_cancel(stream,id,"接收端已取消").await;
+                Ok(Outcome::Cancelled("已取消接收".into()))
+            }
+            result=async{
+                write(stream,&Message::Accept{transfer_id:id}).await?;
+                self.receive_files(stream,directory.path(),&mut space).await
+            }=>result,
+        };
+        if !matches!(result, Ok(Outcome::Done)) {
+            files::discard(directory).await?;
+            return result;
+        }
+        match decision {
+            Decision::Desktop => {
+                tokio::task::spawn_blocking(move || files::publish(directory, &root)).await??;
+            }
+            Decision::Temporary(tx) => {
+                tx.send(Received {
+                    directory,
+                    files: self.files,
+                })
+                .map_err(|_| anyhow!("浏览器会话已关闭，没有保留临时文件"))?;
+            }
+            Decision::Reject => unreachable!(),
+        }
+        // New peers acknowledge the commit with the existing TransferDone
+        // frame. Legacy senders simply close after their last write.
+        let _ = write(stream, &Message::TransferDone { transfer_id: id }).await;
+        Ok(Outcome::Done)
+    }
+
+    async fn receive_files(
+        &self,
+        stream: &mut Stream,
+        root: &std::path::Path,
+        space: &mut super::Reservation,
+    ) -> Result<Outcome> {
+        let id = self.id;
+        for f in &self.files {
+            let path = root.join(&f.relative_path);
+            if f.is_dir {
+                fs::create_dir_all(path).await.context("创建接收目录失败")?;
+            } else {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).await.context("创建父目录失败")?;
+                }
+                if f.size == 0 {
+                    fs::File::create_new(path).await.context("创建空文件失败")?;
+                }
+            }
+        }
+        let mut handles = HashMap::<usize, fs::File>::new();
+        let mut offsets = vec![0u64; self.files.len()];
+        let mut completed = 0;
+        loop {
+            match next(stream, CHUNK_SIZE + 1024).await? {
+                Message::FileChunk {
+                    transfer_id,
+                    file_index,
+                    offset,
+                    data,
+                    // Old clients leave last=false on exact 1 MiB multiples.
+                    // The approved byte count and TransferDone are authoritative.
+                    ..
+                } if transfer_id == id => {
+                    let index = file_index as usize;
+                    let f = self.files.get(index).context("文件编号无效")?;
+                    ensure!(
+                        !f.is_dir && !data.is_empty() && data.len() <= CHUNK_SIZE,
+                        "分块长度或文件类型无效"
+                    );
+                    let end = offsets[index]
+                        .checked_add(data.len() as u64)
+                        .context("文件偏移溢出")?;
+                    ensure!(offset == end && end <= f.size, "文件分块偏移不正确");
+                    if offsets[index] == 0 {
+                        ensure!(handles.len() < 64, "交错文件过多");
+                        let file = fs::File::create_new(root.join(&f.relative_path))
+                            .await
+                            .context("不能创建接收文件")?;
+                        handles.insert(index, file);
+                    }
+                    let handle = handles.get_mut(&index).context("文件已关闭")?;
+                    handle
+                        .write_all(&data)
+                        .await
+                        .context("写入接收文件失败，请检查剩余空间")?;
+                    if end == f.size {
+                        handle.flush().await.context("文件写入未完成")?;
+                        handles.remove(&index);
+                    }
+                    offsets[index] = end;
+                    completed += data.len() as u64;
+                    space.written(data.len() as u64);
+                    push(
+                        self.inner,
+                        Event::Progress {
+                            transfer_id: id,
+                            completed,
+                            total: self.total,
+                            current_file: f.relative_path.clone(),
+                        },
+                    );
+                }
+                Message::TransferDone { transfer_id } if transfer_id == id => {
+                    ensure!(
+                        self.files
+                            .iter()
+                            .zip(offsets)
+                            .all(|(f, bytes)| f.size == bytes),
+                        "文件未完整接收"
+                    );
+                    return Ok(Outcome::Done);
+                }
+                other => return remote_outcome(other, id),
+            }
+        }
+    }
+}
+
+fn remote_outcome(msg: Message, id: Uuid) -> Result<Outcome> {
+    match msg {
+        Message::Cancel {
+            transfer_id,
+            reason,
+        } if transfer_id == id => Ok(Outcome::Cancelled(reason)),
+        Message::Reject {
+            transfer_id,
+            reason,
+        } if transfer_id == id => Ok(Outcome::Rejected(reason)),
+        _ => bail!("对方返回了不匹配的传输消息"),
+    }
+}
+
+type StreamInput = tokio::sync::mpsc::Receiver<Vec<u8>>;
+pub(super) enum Source {
+    Disk(Vec<PathBuf>, bool),
+    Stream(Vec<FileEntry>, u64, StreamInput),
+}
+
+pub(super) async fn send(
+    inner: &Inner,
+    device: DiscoveredDevice,
+    source: Source,
+    id: Uuid,
+    cancel: &CancellationToken,
+    local: Option<Arc<Inner>>,
+) -> Result<Outcome> {
+    let direct = local.is_some();
+    let prepare = async {
+        let (manifest, input) = match source {
+            Source::Disk(paths, keep_folder) => {
+                let scan_cancel = cancel.clone();
+                (
+                    tokio::task::spawn_blocking(move || {
+                        Manifest::collect(paths, scan_cancel, keep_folder)
+                    })
+                    .await??,
+                    None,
+                )
+            }
+            Source::Stream(entries, total, rx) => (
+                Manifest {
+                    entries,
+                    total,
+                    sources: vec![],
+                },
+                Some(rx),
+            ),
+        };
+        let mut stream: Stream = if let Some(recipient) = local {
+            ensure!(!recipient.closed.is_cancelled(), "浏览器已断开");
+            let (client, server) = tokio::io::duplex(256 * 1024);
+            tokio::spawn(async move {
+                if let Err(error) = incoming_stream(&recipient, Box::new(server), 0, true).await {
+                    push(&recipient, Event::Info(format!("本机传输中断：{error}")));
+                }
+            });
+            Box::new(client)
+        } else {
+            let tcp = timeout(Duration::from_secs(12), TcpStream::connect(device.address))
+                .await
+                .context("连接设备超时")?
+                .context("无法连接设备，请检查网络和防火墙")?;
+            prepare_tcp(&tcp)?;
+            Box::new(tcp)
+        };
+        write(
+            &mut stream,
+            &Message::Hello {
+                device_id: inner.id,
+                name: inner.name.clone(),
+                port: 0,
+            },
+        )
+        .await?;
+        let Message::Hello {
+            device_id: peer,
+            port,
+            ..
+        } = next(&mut stream, SMALL).await?
+        else {
+            bail!("设备未响应")
+        };
+        ensure!(
+            peer.is_nil() || peer == device.id,
+            "设备身份已变化，请重新选择"
+        );
+        write(
+            &mut stream,
+            &Message::PairRequest {
+                code: device.pairing_code,
+            },
+        )
+        .await?;
+        let paired = matches!(next(&mut stream, SMALL).await?, Message::PairAccepted);
+        if !direct {
+            remember(inner, device.id, paired);
+        }
+        ensure!(paired, "配对失败，请核对对方的六位配对码");
+        let acknowledge = direct || (!peer.is_nil() && port != 0);
+        Ok::<_, anyhow::Error>((manifest, stream, acknowledge, input))
+    };
+    let (manifest, mut stream, acknowledge, input) = tokio::select! {
+        biased;
+        _=cancel.cancelled()=>return Ok(Outcome::Cancelled("已取消发送".into())),
+        result=prepare=>result?,
+    };
+    push(
+        inner,
+        Event::Waiting {
+            transfer_id: id,
+            files: manifest.entries.clone(),
+        },
+    );
+    write(
+        &mut stream,
+        &Message::Offer {
+            transfer_id: id,
+            files: manifest.entries.clone(),
+        },
+    )
+    .await?;
+    let response = tokio::select! {
+        biased;
+        _=cancel.cancelled()=>{
+            notify_cancel(&mut stream,id,"发送端已取消").await;
+            return Ok(Outcome::Cancelled("已取消发送".into()));
+        }
+        result=control(&mut stream)=>result?,
+    };
+    if !matches!(response,Message::Accept{transfer_id} if transfer_id==id) {
+        return remote_outcome(response, id);
+    }
+    push(
+        inner,
+        Event::Accepted {
+            transfer_id: id,
+            browser: false,
+        },
+    );
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let remote = control(&mut reader);
+    tokio::pin!(remote);
+    let sent = tokio::select! {
+        biased;
+        msg=&mut remote=>return remote_outcome(msg?,id),
+        result=write_files(inner,&mut writer,id,manifest,cancel,input)=>result?,
+        // If the peer stops reading part-way through a frame, a Cancel frame
+        // cannot be interleaved. Bound the wait and let EOF discard staging.
+        _=async{cancel.cancelled().await;tokio::time::sleep(Duration::from_millis(800)).await;}=>{
+            return Ok(Outcome::Cancelled("已取消发送".into()));
+        }
+    };
+    if !matches!(sent, Outcome::Done) || !acknowledge {
+        return Ok(sent);
+    }
+    let reply = tokio::select! {
+        biased;
+        r=timeout(IO_TIMEOUT,remote)=>r.context("等待接收端落盘确认超时")??,
+        _=cancel.cancelled()=>return Ok(Outcome::Cancelled("已取消等待确认，对方可能已收到文件".into())),
+    };
+    match reply {
+        Message::TransferDone { transfer_id } if transfer_id == id => Ok(Outcome::Done),
+        msg => remote_outcome(msg, id),
+    }
+}
+
+async fn write_files(
+    inner: &Inner,
+    writer: &mut (impl AsyncWrite + Unpin),
+    id: Uuid,
+    manifest: Manifest,
+    cancel: &CancellationToken,
+    mut input: Option<StreamInput>,
+) -> Result<Outcome> {
+    let mut completed = 0;
+    for (index, entry) in manifest.entries.iter().enumerate() {
+        if cancel.is_cancelled() {
+            notify_cancel(writer, id, "发送端已取消").await;
+            return Ok(Outcome::Cancelled("已取消发送".into()));
+        }
+        if entry.is_dir {
+            continue;
+        }
+        let mut file = if input.is_none() {
+            Some(
+                fs::File::open(&manifest.sources[index])
+                    .await
+                    .context("源文件无法打开")?,
+            )
+        } else {
+            None
+        };
+        let mut offset = 0u64;
+        while offset < entry.size {
+            if cancel.is_cancelled() {
+                notify_cancel(writer, id, "发送端已取消").await;
+                return Ok(Outcome::Cancelled("已取消发送".into()));
+            }
+            let size = (entry.size - offset).min(CHUNK_SIZE as u64) as usize;
+            let data = if let Some(rx) = input.as_mut() {
+                let bytes = stream_chunk(rx, cancel, writer, id).await?;
+                ensure!(bytes.len() == size, "上传内容与确认清单不符");
+                bytes
+            } else {
+                let mut bytes = vec![0; size];
+                file.as_mut()
+                    .context("缺少源文件")?
+                    .read_exact(&mut bytes)
+                    .await
+                    .context("源文件已改变或读取失败")?;
+                bytes
+            };
+            offset += size as u64;
+            write(
+                writer,
+                &Message::FileChunk {
+                    transfer_id: id,
+                    file_index: index as u32,
+                    offset,
+                    data,
+                    last: offset == entry.size,
+                },
+            )
+            .await?;
+            completed += size as u64;
+            push(
+                inner,
+                Event::Progress {
+                    transfer_id: id,
+                    completed,
+                    total: manifest.total,
+                    current_file: entry.relative_path.clone(),
+                },
+            );
+        }
+        if let Some(file) = file {
+            ensure!(
+                file.metadata().await?.len() == entry.size,
+                "发送期间文件大小发生变化"
+            );
+        }
+    }
+    // EOF alone is not success. Both SAF and multipart must verify the full
+    // input, including zero-length files, before committing with an empty block.
+    if let Some(rx) = input.as_mut() {
+        ensure!(
+            stream_chunk(rx, cancel, writer, id).await?.is_empty(),
+            "上传清单之外的数据"
+        );
+    }
+    if cancel.is_cancelled() {
+        notify_cancel(writer, id, "发送端已取消").await;
+        return Ok(Outcome::Cancelled("已取消发送".into()));
+    }
+    write(writer, &Message::TransferDone { transfer_id: id }).await?;
+    Ok(Outcome::Done)
+}
+
+async fn stream_chunk(
+    rx: &mut StreamInput,
+    cancel: &CancellationToken,
+    writer: &mut (impl AsyncWrite + Unpin),
+    id: Uuid,
+) -> Result<Vec<u8>> {
+    tokio::select! {
+        biased;
+        _=cancel.cancelled()=>{
+            notify_cancel(writer,id,"发送端已取消").await;
+            bail!("已取消发送")
+        },
+        chunk=timeout(IO_TIMEOUT,rx.recv())=>chunk.context("已同意，但发送端没有继续提供数据")?.context("源文件读取或上传中断"),
+    }
+}

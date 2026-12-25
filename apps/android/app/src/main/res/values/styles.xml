@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.LanDrop" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#205EE6</item>
+    </style>
+    <color name="launcher_blue">#205EE6</color>
+</resources>

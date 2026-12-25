@@ -1,0 +1,19 @@
+[package]
+name = "landrop-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+dirs = "5"
+eframe = "0.29"
+landrop-core = { path = "../../crates/landrop-core" }
+landrop-web = { path = "../../crates/landrop-web" }
+rfd = "0.15"
+uuid = "1"
+
+qrcode = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f7fc">
+  <title>LanDrop · 局域网文件传输</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%232569fa'/%3E%3Cpath d='M6 18 34 7 23 34 17 23 29 12 15 21Z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="plane" viewBox="0 0 24 24"><path d="M21 3 3 10.3l7.4 3.3 3.3 7.4L21 3ZM10.4 13.6 21 3"/></symbol>
+    <symbol id="sliders" viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2.5"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9c0 1 .8 2 2 2"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18"/></symbol>
+    <symbol id="add" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10l-7-7Zm0 0v7h7M8 14h8m-8 3h5"/></symbol>
+    <symbol id="screen" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13.5" rx="2.5"/><path d="M8 21h8m-4-3.5V21"/></symbol>
+    <symbol id="mobile" viewBox="0 0 24 24"><rect x="5.5" y="2" width="13" height="20" rx="3"/><path d="M11 18.5h2"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4.5 5L19 7"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="transfer" viewBox="0 0 24 24"><path d="M4 8h16l-4-4m4 12H4l4 4"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="wifi" viewBox="0 0 24 24"><path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8 16a6 6 0 0 1 8 0M12 20h.01"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+    <symbol id="box" viewBox="0 0 24 24"><path d="M3 13 6 5h12l3 8v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5Zm0 0h5l1.5 3h5l1.5-3h5"/></symbol>
+  </svg>
+  <header><div class="wrap bar">
+    <div class="brand"><div class="logo"><svg><use href="#plane"/></svg></div>LanDrop</div>
+    <div class="tools">
+      <span id="connectionStatus" class="pill" role="status"><i></i><span>正在连接</span></span>
+      <button class="icon-only" id="settingsButton" type="button" aria-label="连接设置" title="连接设置"><svg><use href="#sliders"/></svg></button>
+    </div>
+  </div></header>
+  <main class="wrap">
+    <div id="preview" hidden>静态预览 · 不连接设备，不会发送文件 <button id="previewIncoming" class="link">预览接收</button></div>
+    <div class="intro">
+      <div><h1>把文件送到身边的设备</h1><p id="introCopy">选择文件和接收设备，在同一局域网内传输。</p></div>
+      <button id="copyAddressButton" class="address" type="button" title="复制 Web 地址">
+        <span class="glyph"><svg><use href="#wifi"/></svg></span>
+        <span><small>本机 Web 入口</small><b id="webAddress">正在连接</b></span>
+        <svg><use href="#copy"/></svg>
+      </button>
+    </div>
+    <div class="notice" id="warning" role="alert" hidden></div>
+    <div class="workspace">
+      <section class="card content">
+        <div class="heading">
+          <div><h2>发送内容</h2><p id="selectionSummary">还没有选择文件</p><p id="selectionError" class="error" hidden></p></div>
+          <button class="link" id="clearFilesButton" hidden>清空</button>
+        </div>
+        <input id="fileInput" type="file" multiple hidden>
+        <input id="folderInput" type="file" webkitdirectory multiple hidden>
+        <div class="drop" id="dropZone">
+          <svg class="art" viewBox="0 0 156 102" fill="none" stroke="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="folderTop" x1="0" x2=".85" y1="0" y2="1"><stop stop-color="#82c4ff"/><stop offset="1" stop-color="#3377f7"/></linearGradient>
+              <linearGradient id="folderBack" x1="0" x2="1" y1="0" y2=".9"><stop stop-color="#4289ff"/><stop offset="1" stop-color="#105adf"/></linearGradient>
+              <linearGradient id="filePage" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#dfecff"/></linearGradient>
+            </defs>
+            <ellipse cx="78" cy="90" rx="47" ry="6" fill="#d8e8ff"/>
+            <path d="M19 50h8m-4-4v8m104 13h6m-3-3v6" stroke="#83b2fb" stroke-width="2.5"/>
+            <circle cx="120" cy="18" r="3" fill="#b7d5ff"/><circle cx="32" cy="75" r="2.8" fill="#76a5f9"/>
+            <path d="M34 35q0-7 7-7h24l9 9h37q7 0 6 9l-4 36q-1 8-8 8H48q-8 0-9-8Z" fill="url(#folderBack)"/>
+            <rect x="59" y="18" width="46" height="59" rx="5" transform="rotate(13 82 46)" fill="#b6d6ff"/>
+            <g transform="rotate(-9 75 40)"><rect x="52" y="9" width="44" height="61" rx="6" fill="url(#filePage)" stroke="#d3e6ff"/><path d="M61 23h15m-15 8h26m-26 8h23" stroke="#8bb8ff" stroke-width="3.4"/></g>
+            <path d="M39 81 32 51q-1-6 6-6h78q8 0 6 7l-8 30q-2 8-10 8H49q-8 0-10-9Z" fill="url(#folderTop)"/>
+            <path d="M78 77V57m-8 8 8-8 8 8" stroke="white" stroke-width="4.5"/>
+          </svg>
+          <h3 id="dropTitle">将文件拖放到这里</h3>
+          <div id="selectedFiles" hidden></div>
+          <div id="filePages" hidden>
+            <button class="link" id="previousFiles" type="button">上一页</button>
+            <span id="filePageNumber"></span>
+            <button class="link" id="nextFiles" type="button">下一页</button>
+          </div>
+          <div class="choices">
+            <button id="chooseFilesButton" class="primary"><svg><use href="#add"/></svg>选择文件</button>
+            <button id="chooseFolderButton" class="secondary"><svg><use href="#folder"/></svg>文件夹</button>
+          </div>
+          <small id="limits">连接电脑后显示每批上限</small>
+        </div>
+      </section>
+      <section class="card targets">
+        <div class="heading">
+          <div><h2>附近设备</h2><p id="deviceSummary">正在发现局域网设备</p></div>
+          <button class="icon-only" id="refreshButton" title="刷新设备列表" aria-label="刷新设备列表"><svg><use href="#refresh"/></svg></button>
+        </div>
+        <div id="deviceList" hidden></div>
+        <div id="deviceEmpty" class="empty">
+          <div class="radar"><span><svg><use href="#wifi"/></svg></span></div>
+          <h3>正在寻找附近设备</h3><p>请在另一台设备上打开 LanDrop</p>
+        </div>
+        <div class="send-area">
+          <p id="pairHint" hidden></p>
+          <button class="primary wide" id="sendButton" disabled><svg><use href="#plane"/></svg><span>选择设备后发送</span></button>
+        </div>
+      </section>
+    </div>
+    <section class="card activity">
+      <div class="heading"><h2>传输动态</h2><small id="activityCaption">本次运行</small></div>
+      <div id="upload"></div>
+      <div id="active"></div>
+      <div id="downloads"></div>
+      <div id="recent"></div>
+      <div id="activityEmpty"><span class="glyph gray"><svg><use href="#box"/></svg></span>暂无传输记录</div>
+    </section>
+    <footer><svg><use href="#wifi"/></svg>仅在可信局域网内使用 · 不经过云端</footer>
+  </main>
+  <dialog id="connectionDialog" aria-labelledby="loginHeading">
+    <form id="connectionForm">
+      <div class="logo large"><svg><use href="#plane"/></svg></div>
+      <h2 id="loginHeading">连接到 LanDrop</h2>
+      <p>在电脑端打开「连接设置」，复制 Web 访问令牌。也可以直接扫描电脑上的二维码。</p>
+      <label for="accessToken">访问令牌</label>
+      <input id="accessToken" type="password" placeholder="粘贴电脑端的访问令牌" autocomplete="off" required maxlength="128" spellcheck="false">
+      <p class="error" role="alert" id="connectionError" hidden></p>
+      <button class="primary wide" id="connectionSubmit">连接</button>
+      <small class="foot">请仅在可信网络中使用，此连接未加密。</small>
+    </form>
+  </dialog>
+  <dialog id="pairingDialog" aria-labelledby="pairHeading">
+    <form id="pairingForm">
+      <button type="button" class="icon-only close" aria-label="关闭"><svg><use href="#close"/></svg></button>
+      <span class="glyph"><svg><use href="#lock"/></svg></span>
+      <h2 id="pairHeading">连接到 <span id="pairingDeviceName"></span></h2>
+      <p>首次发送时，请输入对方「连接设置」中的六位配对码。</p>
+      <label for="pairingCode">设备配对码</label>
+      <input id="pairingCode" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required placeholder="000000" autocomplete="one-time-code">
+      <p class="error" id="pairingError" role="alert" hidden></p>
+      <button id="pairingSubmit" class="primary wide">确认并发送</button>
+    </form>
+  </dialog>
+  <dialog id="settingsDialog" aria-labelledby="settingsTitle">
+    <div class="sheet">
+      <button class="icon-only close" aria-label="关闭"><svg><use href="#close"/></svg></button>
+      <span class="glyph"><svg><use href="#sliders"/></svg></span>
+      <h2 id="settingsTitle">连接设置</h2>
+      <p>电脑端选择下方的浏览器名称，即可向此页面发送文件。</p>
+      <dl><dt>浏览器名称</dt><dd id="browserName"></dd><dt>本机名称</dt><dd id="hostName"></dd><dt>本机配对码</dt><dd id="hostCode"></dd><dt>Web 地址</dt><dd id="hostUrl"></dd></dl>
+      <small>退出将撤销本浏览器未使用的下载链接。请先保存收到的文件。</small>
+      <button class="secondary wide" id="logout">断开此浏览器</button>
+    </div>
+  </dialog>
+  <dialog id="incomingDialog" aria-labelledby="incomingTitle">
+    <div class="sheet">
+      <button class="icon-only close" aria-label="稍后处理"><svg><use href="#close"/></svg></button>
+      <span class="glyph"><svg><use href="#download"/></svg></span>
+      <h2 id="incomingTitle">收到传输请求</h2>
+      <p><b id="incomingSender"></b> 想要发送 <span id="incomingSummary"></span></p>
+      <div id="incomingNames"></div>
+      <small id="receiveHint"></small>
+      <p class="error" id="incomingError" role="alert" hidden></p>
+      <div class="choices"><button id="rejectIncomingButton" class="secondary">拒绝</button><button id="acceptIncomingButton" class="primary">在浏览器接收</button></div>
+    </div>
+  </dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
