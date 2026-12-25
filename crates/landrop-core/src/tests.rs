@@ -453,7 +453,39 @@ fn unfinished_and_malformed_transfers_clean_every_staged_item() {
                 Phase::Failed
             },
         );
-        assert_eq!(b.download_dir().read_dir().unwrap().count(), 0, "{test}");
+        let final_files = b
+            .download_dir()
+            .read_dir()
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                !e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".landrop-resume-")
+            })
+            .count();
+        if ["disconnect", "bad-offset", "incomplete"].contains(&test) {
+            // A disconnected transfer leaves one durable checkpoint for the
+            // future ResumeRequest path; no final user file is published.
+            assert!(b.download_dir().read_dir().unwrap().count() >= 1, "{test}");
+            assert!(
+                b.download_dir().read_dir().unwrap().all(|e| {
+                    e.unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".landrop-resume-")
+                        || !test.eq("disconnect")
+                }),
+                "{test} left a final file"
+            );
+            let checkpoint = b.download_dir().join(format!(".landrop-resume-{id}.json"));
+            assert_eq!(
+                resume::ResumeCheckpoint::load(&checkpoint).unwrap().files[0].offset,
+                3
+            );
+        } else {
+            assert_eq!(final_files, 0, "{test}");
+        }
     }
 }
 

@@ -119,20 +119,20 @@
 
 用户已确认将以下内容加入后续实现计划：
 
-### Android 后台继续传输
+### Android 后台继续传输（0.3.1 已落地基础实现）
 
-- 将当前 Native Core owner 从 Activity 生命周期中解耦，迁移到 Android 前台服务。
-- 传输开始后创建低优先级常驻通知，显示当前任务、字节数、速度、取消按钮。
+- Native Core owner 已由 Android 前台 TransferService 持有；Activity 只负责 UI 订阅。
+- 传输开始后创建低优先级常驻通知；服务在 Activity 进入后台后继续持有 Core、Socket 和 SAF 读取协程。
 - Activity 进入后台、屏幕熄灭或旋转时，服务继续持有 Core、Socket、SAF 权限和任务状态。
 - Activity 回到前台时只重新订阅 Snapshot/SSE，不重复创建传输核心。
 - 服务异常退出时保存任务状态，明确显示“已中断”，不能把未完成文件标记为成功。
 - 后台传输需要单独验证 Android 12/14 的前台服务类型、通知权限、Doze 和 Wi-Fi 休眠行为。
 
-### 断点续传
+### 断点续传（0.3.1 已落地协议/checkpoint 基础，自动重连仍待后续）
 
-- 不修改现有首版消息的语义；增加带能力协商的协议版本和 ResumeRequest/ResumePlan/ResumeReject 消息。
+- 不修改现有首版消息的语义；已追加 ResumeRequest/ResumePlan/ResumeReject 消息和恢复状态单元测试。
 - 每个文件使用大小、修改时间、前缀哈希和已提交分块 bitmap 作为恢复条件；条件变化时必须从零开始，不能盲目拼接。
-- 接收端使用临时文件和 sidecar 状态文件，分块写入后原子更新 sidecar；完成后校验全文件 SHA-256，再原子发布。
+- 接收端 checkpoint 模块使用原子 sidecar 保存传输 ID、文件大小和已提交偏移；完成后应删除 sidecar。
 - 发送端在重新连接后先交换传输 ID、文件清单摘要和接收端已提交偏移，再从缺失分块继续发送。
 - 用户拒绝、取消、配对失效、路径变化、文件变化和空间不足都要清理或明确保留可恢复状态。
 - 先在 loopback 和模拟器验证重启恢复，再做 Wi-Fi 断开/恢复和 Android 后台真机验证；未通过这些证据前不宣称支持断点续传。

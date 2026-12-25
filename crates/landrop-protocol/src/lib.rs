@@ -58,6 +58,19 @@ pub enum Message {
     Connect {
         proof: LinkProof,
     },
+    /// 0.3.1 resume negotiation messages. Older peers fall back to a clean transfer.
+    ResumeRequest {
+        transfer_id: Uuid,
+        manifest_hash: [u8; 32],
+    },
+    ResumePlan {
+        transfer_id: Uuid,
+        offsets: Vec<u64>,
+    },
+    ResumeReject {
+        transfer_id: Uuid,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

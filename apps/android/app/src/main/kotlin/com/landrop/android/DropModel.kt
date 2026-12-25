@@ -36,7 +36,7 @@ internal enum class Tool { Settings, Connect, Scan, Display, Diagnostics }
 
 // singleTask prevents a second Activity stack. This process-local counter
 // also covers overlapping owners during recreation or explicit launches.
-private object RuntimeOwner {
+internal object RuntimeOwner {
     private var handle=0L
     private var refs=0
     @Synchronized fun acquire(app:Application):Long {
@@ -135,6 +135,7 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
     val folderName get() = if (folder == root) "" else folder.relativeTo(root).path
 
     init {
+        if (handle != 0L) TransferService.start(application)
         if(handle!=0L) runCatching { connectivity?.registerDefaultNetworkCallback(observer) }
         if (handle != 0L) viewModelScope.launch {
             while (true) {
@@ -179,6 +180,7 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
         if (job == null || job.finished) {
             producing?.cancel()
             producing = null
+            TransferService.cancel(id)
             sendingId = null
             if (job?.phase == "completed") selection = null
             val retry=requestedPin
@@ -190,25 +192,10 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
             }
         } else if (job.phase == "transferring" && producing == null) {
             val batch = selection ?: return cancel(id)
-            producing = viewModelScope.launch {
-                try {
-                    withContext(Dispatchers.IO) { resolver.sendApproved(handle, id, batch) }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // Never log a URI, a filename, a PIN or provider exception text.
-                    Log.w("LanDrop", "Document transfer: ${e.javaClass.simpleName}")
-                    if (Native.nativeCancel(handle, id)) {
-                        error = when (e) {
-                            is SourceChanged -> "源文件大小已变化，本批已停止。请重新选择文件。"
-                            is SecurityException -> "所选文件的访问权限已失效，请重新选择。"
-                            is FileNotFoundException -> "找不到源文件，可能已被移动或删除。请重新选择。"
-                            is TransferEnded -> "传输已经中断，请查看任务状态。"
-                            else -> "无法读取源文件，请检查文件或先保存到本机。"
-                        }
-                    }
-                }
-            }
+            // SAF reads live in the foreground service, not viewModelScope.
+            // Activity recreation/backgrounding therefore does not cancel the producer.
+            TransferService.submit(getApplication(), handle, id, batch)
+            producing = Job()
         }
     }
 
@@ -390,6 +377,7 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
     }
     fun cancel(id: String) {
         if (!Native.nativeCancel(handle, id)) notify("此任务已结束")
+        TransferService.cancel(id)
         if (sendingId == id) producing?.cancel()
     }
 

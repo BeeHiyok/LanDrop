@@ -14,6 +14,7 @@ mod files;
 pub use delivery::{Delivery, DownloadKind};
 mod space;
 pub use space::{usable_bytes, Reservation};
+pub mod resume;
 mod state;
 mod transfer;
 

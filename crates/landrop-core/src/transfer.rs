@@ -329,6 +329,9 @@ impl Inbound<'_> {
             .prefix(".landrop-in-")
             .tempdir_in(&root)
             .context("无法创建接收缓存")?;
+        let checkpoint_path = super::resume::ResumeCheckpoint::checkpoint_path(&root, id);
+        let mut checkpoint = super::resume::ResumeCheckpoint::new(id, &self.files)?;
+        checkpoint.save_atomic(&checkpoint_path)?;
         push(
             self.inner,
             Event::Accepted {
@@ -344,11 +347,14 @@ impl Inbound<'_> {
             }
             result=async{
                 write(stream,&Message::Accept{transfer_id:id}).await?;
-                self.receive_files(stream,directory.path(),&mut space).await
+                self.receive_files(stream,directory.path(),&mut space,&mut checkpoint,&checkpoint_path).await
             }=>result,
         };
         if !matches!(result, Ok(Outcome::Done)) {
             files::discard(directory).await?;
+            if matches!(result, Ok(Outcome::Cancelled(_)) | Ok(Outcome::Rejected(_))) {
+                let _ = fs::remove_file(&checkpoint_path).await;
+            }
             return result;
         }
         match decision {
@@ -364,6 +370,7 @@ impl Inbound<'_> {
             }
             Decision::Reject => unreachable!(),
         }
+        let _ = fs::remove_file(&checkpoint_path).await;
         // New peers acknowledge the commit with the existing TransferDone
         // frame. Legacy senders simply close after their last write.
         let _ = write(stream, &Message::TransferDone { transfer_id: id }).await;
@@ -375,6 +382,8 @@ impl Inbound<'_> {
         stream: &mut Stream,
         root: &std::path::Path,
         space: &mut super::Reservation,
+        checkpoint: &mut super::resume::ResumeCheckpoint,
+        checkpoint_path: &std::path::Path,
     ) -> Result<Outcome> {
         let id = self.id;
         for f in &self.files {
@@ -431,6 +440,8 @@ impl Inbound<'_> {
                         handles.remove(&index);
                     }
                     offsets[index] = end;
+                    checkpoint.set_offset(index, end)?;
+                    checkpoint.save_atomic(checkpoint_path)?;
                     completed += data.len() as u64;
                     space.written(data.len() as u64);
                     push(
