@@ -191,6 +191,9 @@ pub(crate) struct Model {
 }
 
 impl Model {
+    pub fn reset_network(&mut self) {
+        self.devices.clear();
+    }
     pub fn resolve(&self, id: Uuid) -> Option<DiscoveredDevice> {
         self.devices
             .get(&id)

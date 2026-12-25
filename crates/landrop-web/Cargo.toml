@@ -8,7 +8,6 @@ license.workspace = true
 anyhow = "1"
 axum = { version = "0.8", features = ["multipart"] }
 futures-util = "0.3"
-if-addrs = "0.13"
 landrop-core = { path = "../landrop-core" }
 landrop-protocol = { path = "../landrop-protocol" }
 parking_lot = "0.12"

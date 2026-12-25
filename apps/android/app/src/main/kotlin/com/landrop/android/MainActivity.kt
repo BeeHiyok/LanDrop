@@ -17,7 +17,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -30,44 +29,46 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModelProvider
 
 class MainActivity : ComponentActivity() {
+    private lateinit var model:DropModel
+    override fun onStart(){super.onStart();model.foreground(true)}
+    override fun onStop(){model.foreground(false);super.onStop()}
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val model = ViewModelProvider(this)[DropModel::class.java]
+        model = ViewModelProvider(this)[DropModel::class.java]
         setContent { LanDrop(model) }
     }
 }
 
-private val Blue = Color(0xFF205EE6)
-private val Ink = Color(0xFF14223C)
-private val Muted = Color(0xFF52637A)
-private val Green = Color(0xFF007761)
-private val Rose = Color(0xFFAE303E)
-private val Paper = Color(0xFFF2F5FA)
+internal val Blue = Color(0xFF205EE6)
+internal val Ink = Color(0xFF14223C)
+internal val Muted = Color(0xFF52637A)
+internal val Green = Color(0xFF007761)
+internal val Rose = Color(0xFFAE303E)
+internal val Paper = Color(0xFFF2F5FA)
 private val PanelShape = RoundedCornerShape(20.dp)
 
 @Composable
 private fun size(n: Long) = Formatter.formatShortFileSize(LocalContext.current, n)
 
 @Composable
-private fun Caption(text: String, color: Color = Muted) {
+internal fun Caption(text: String, color: Color = Muted) {
     Text(text, color = color, style = MaterialTheme.typography.bodyMedium)
 }
 
 @Composable
-private fun Heading(text: String, modifier: Modifier = Modifier) {
+internal fun Heading(text: String, modifier: Modifier = Modifier) {
     Text(text, modifier, color = Ink, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 }
 
 @Composable
-private fun Panel(content: @Composable ColumnScope.() -> Unit) {
+internal fun Panel(content: @Composable ColumnScope.() -> Unit) {
     Surface(color = Color.White, shape = PanelShape, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
     }
@@ -119,6 +120,9 @@ private fun LanDrop(m: DropModel) {
                         Text(state?.pin ?: "------", color = Blue, fontSize = 20.sp,
                             letterSpacing = 1.sp, fontWeight = FontWeight.Bold)
                     }
+                    TextButton(onClick={m.panel(Tool.Settings)},contentPadding=PaddingValues(4.dp),modifier=Modifier.widthIn(min=48.dp)){
+                        Text("设置",fontWeight=FontWeight.SemiBold)
+                    }
                 }
                 Row(Modifier.fillMaxWidth().background(Color(0xFFE3EAF5), RoundedCornerShape(16.dp)).padding(4.dp)) {
                     for (page in Page.entries) {
@@ -139,7 +143,19 @@ private fun LanDrop(m: DropModel) {
                         TextButton(onClick = m::clearError) { Text("关闭") }
                     }
                 }
-                if (!state?.warning.isNullOrBlank()) Caption(state.warning, Rose)
+                if (!state?.warning.isNullOrBlank()) Row(verticalAlignment=Alignment.CenterVertically){
+                    Text(state.warning,Modifier.weight(1f),color=Rose,fontSize=13.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
+                    TextButton(onClick={m.panel(Tool.Diagnostics)}){Text("查看原因")}
+                }
+                if (!m.sharedStorage) Row(
+                    Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("授权后，接收文件会直接保存到公共 Downloads/LanDrop 目录。",
+                        Modifier.weight(1f), color = Rose, fontSize = 13.sp,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = m::requestSharedStorage) { Text("授权共享目录") }
+                }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (m.page) {
                         Page.Send -> SendPane(m)
@@ -149,6 +165,8 @@ private fun LanDrop(m: DropModel) {
                 }
             }
         }
+        m.tool?.let { tool->key(tool){NetworkTools(m,tool)} }
+        if(m.tool==null) m.pairing?.let{device->PairDialog(m,device)}
         m.incoming?.let { request -> key(request.id) { Incoming(m, request) } }
     }
 }
@@ -160,7 +178,6 @@ private fun SendPane(m: DropModel) {
     val batch = m.selection
     val target = m.selectedDevice
     val devices = m.snapshot?.devices.orEmpty()
-    var pairing by remember { mutableStateOf<Device?>(null) }
     var review by remember { mutableStateOf(false) }
     val pending = m.sendingId
     Column(Modifier.fillMaxSize(),verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -193,12 +210,24 @@ private fun SendPane(m: DropModel) {
                 }
             }
             item {
-                Panel {
-                    Heading("接收设备")
-                    if (devices.isEmpty()) {
-                        Caption(if (m.snapshot?.port == 0) "正在启动传输服务…" else
-                            "正在查找附近设备。请让电脑打开 LanDrop，并连接同一个局域网。")
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                    Button(onClick={m.panel(Tool.Scan)},enabled=!m.busy && !m.networkBusy,
+                        modifier=Modifier.weight(1f).heightIn(min=48.dp),shape=RoundedCornerShape(16.dp)){
+                        Text("扫码连接",fontWeight=FontWeight.SemiBold)
                     }
+                    OutlinedButton(onClick={m.panel(Tool.Connect)},enabled=!m.busy && !m.networkBusy,
+                        modifier=Modifier.weight(1f).heightIn(min=48.dp),shape=RoundedCornerShape(16.dp)){
+                        Text("手动连接",fontWeight=FontWeight.SemiBold)
+                    }
+                }
+            }
+            item {
+                Panel {
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                        Heading("附近设备",Modifier.weight(1f))
+                        TextButton(onClick={m.refresh()}){Text("刷新")}
+                    }
+                    if (devices.isEmpty()) NoDevices(m)
                     for (device in devices) {
                         val selected = device.id == target?.id
                         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
@@ -209,7 +238,7 @@ private fun SendPane(m: DropModel) {
                             Column(Modifier.weight(1f)) {
                                 Text(device.name, color = if (selected) Blue else Ink, fontWeight = FontWeight.SemiBold,
                                     maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Caption((if (device.paired) "已配对" else "首次需配对") + " · " + device.address.substringBefore(':'))
+                                Caption("在线 · "+(if (device.paired) "已配对" else "首次需配对") + " · " + device.address.substringBefore(':'),if(selected)Blue else Green)
                             }
                             RadioButton(selected, onClick = null, enabled = !m.busy)
                         }
@@ -217,16 +246,18 @@ private fun SendPane(m: DropModel) {
                 }
             }
             item {
-                Caption("每批都要对方同意才会传输。等待时请保持应用打开，仅在可信局域网使用。")
                 m.snapshot?.takeIf { it.port != 0 }?.let { Caption("本机接收端口 · ${it.port}") }
+                Caption("对方同意后才会传输。请保持应用打开，仅在可信局域网使用。")
             }
+            val offline=m.snapshot?.net?.history.orEmpty().filter{h->devices.none{it.id==h.id}}
+            if(offline.isNotEmpty())item{HistoryPanel(m,offline)}
         }
         Button(
             enabled = pending != null || (!m.busy && target != null && batch != null),
             onClick = {
                 if (pending != null) m.show(Page.Transfers)
                 else if (target != null) {
-                    if (target.paired) m.send(target.id, "") else pairing = target
+                    if (target.paired) m.send(target.id, "") else m.pair(target)
                 }
             },
             shape = RoundedCornerShape(17.dp), modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)
@@ -249,22 +280,7 @@ private fun SendPane(m: DropModel) {
                 items(batch.entries) { Text(it.path + if (it.directory) "/" else " · " + size(it.bytes)) }
             }
         }, confirmButton = { TextButton(onClick = { review = false }) { Text("完成") } })
-    pairing?.let { device ->
-        var pin by remember { mutableStateOf("") }
-        AlertDialog(onDismissRequest = { pairing = null },
-            title = { Text("首次配对") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Caption("请输入「${device.name}」显示的六位配对码。配对后仍需对方确认。")
-                    OutlinedTextField(value = pin, onValueChange = { pin = it.filter { c -> c in '0'..'9' }.take(6) },
-                        singleLine = true, label = { Text("配对码") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                    if (target?.id != device.id) Caption("设备已离线", Rose)
-                }
-            },
-            confirmButton = { Button(enabled = pin.length == 6 && target?.id == device.id && !m.busy,
-                onClick = { pairing = null; m.send(device.id, pin) }) { Text("配对并发送") } },
-            dismissButton = { TextButton(onClick = { pairing = null }) { Text("取消") } })
-    }
+
 }
 
 @Composable
@@ -348,7 +364,8 @@ private fun Inbox(m: DropModel) {
                     if (m.folderName.isNotEmpty()) TextButton(onClick = m::up) { Text("上一级") }
                     TextButton(onClick = { m.show(Page.Inbox) }) { Text("刷新") }
                 }
-                Caption("文件存放在应用内，卸载会清除。另存到系统目录会额外占用一份空间。")
+                Caption(if (m.sharedStorage) "文件直接保存到公共 Downloads/LanDrop/downloads；应用内仍保留收件箱索引。"
+                    else "当前未授权共享目录，文件暂存于应用目录；授权后重启即可直接保存到公共 Downloads/LanDrop。")
                 if (m.loading || m.exportBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 else if (m.saved.isEmpty()) Caption("此处还没有文件。")
             }
@@ -363,6 +380,7 @@ private fun Inbox(m: DropModel) {
                     if (entry.directory) {
                         TextButton(onClick = { m.openFolder(entry) }) { Text("打开") }
                     } else {
+                        TextButton(onClick = { m.open(entry) }) { Text("直接打开") }
                         OutlinedButton(enabled = !m.exportBusy, onClick = {
                             if (m.beginExport(entry)) save.launch(entry.file.name)
                         }) { Text("另存为") }

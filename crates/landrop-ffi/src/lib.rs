@@ -154,9 +154,103 @@ pub extern "system" fn Java_com_landrop_android_Native_nativeSnapshot(
     _object: JObject,
     handle: jlong,
 ) -> jstring {
-    get(handle)
-        .and_then(|p| serde_json::to_string(&p.core.snapshot()).ok())
-        .map_or(std::ptr::null_mut(), |data| output(&env, data))
+    let Some(p) = get(handle) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(mut value) = serde_json::to_value(p.core.snapshot()) else {
+        return std::ptr::null_mut();
+    };
+    let n = p.core.network_status();
+    value["network"] = json!({
+        "config":n.config,"selected":n.selected,"tcp_error":n.tcp_error,
+        "udp_error":n.udp_error,"history":n.history,"epoch":n.generation,
+        "qr_alive":p.core.link_available(),"udp":n.udp.map(|a|a.port()),
+    });
+    output(&env, value.to_string())
+}
+
+// This API is local JNI only. It is not a Web route and never handles a
+// file request or returns a master Web token.
+fn network(core: &Core, request: &str) -> Result<serde_json::Value> {
+    ensure!(request.len() < 4096, "请求过长");
+    let v: serde_json::Value = serde_json::from_str(request).context("请求无效")?;
+    let arg = |key: &str| v[key].as_str().unwrap_or("");
+    let result = match arg("op") {
+        "refresh" => {
+            core.refresh_discovery();
+            json!({"ok":true})
+        }
+        "check" | "apply" => {
+            let mut cfg = core.network_config();
+            let port = |key: &str| -> Result<u16> {
+                let text = arg(key);
+                ensure!(
+                    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()),
+                    "端口仅支持 1–65535 的数字"
+                );
+                text.parse::<u16>()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .context("端口必须为 1–65535")
+            };
+            cfg.tcp = if arg("tcp").is_empty() {
+                0
+            } else {
+                port("tcp")?
+            };
+            cfg.udp = port("udp")?;
+            cfg.mdns = v["mdns"].as_bool().unwrap_or(true);
+            if arg("op") == "apply" {
+                core.apply_network(cfg)?
+            } else {
+                core.check_network(&cfg)?
+            }
+            json!({"ok":true})
+        }
+        "retry" => {
+            core.apply_network(core.network_config())?;
+            core.refresh_discovery();
+            json!({"ok":true})
+        }
+        "diag" => json!({"text":core.network_status().diagnostic(core.snapshot().devices.len())}),
+        "local_qr" => {
+            let ip = core
+                .network_status()
+                .selected
+                .first()
+                .context("未连接到局域网")?
+                .ip;
+            let link = core.issue_native_link(ip, None)?;
+            json!({"link":link,"ttl":landrop_core::QR_TTL.as_secs()})
+        }
+        "revoke" => {
+            core.revoke_native_link();
+            json!({"ok":true})
+        }
+        "scan" => json!({"device":core.connect_qr(arg("link"))?}),
+        "dial" => json!({"device":core.connect_ip(arg("address"),arg("pin"))?}),
+        "reconnect" => {
+            json!({"device":core.reconnect(arg("id").parse().context("设备编号不正确")?)?})
+        }
+        _ => anyhow::bail!("不支持此操作"),
+    };
+    Ok(result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_landrop_android_Native_nativeNetwork(
+    mut env: JNIEnv,
+    _object: JObject,
+    handle: jlong,
+    request: JString,
+) -> jstring {
+    let result = (|| {
+        let p = get(handle).context("服务未启动")?;
+        let request = string(&mut env, request).context("请求无效")?;
+        network(&p.core, &request)
+    })()
+    .unwrap_or_else(|e| json!({"error":e.to_string()}));
+    output(&env, result.to_string())
 }
 
 fn respond(core: &Core, id: &str, accept: bool) -> bool {

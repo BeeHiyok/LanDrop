@@ -8,6 +8,7 @@ internal object Native {
     external fun nativeStart(name: String, storage: String): Long
     external fun nativeDestroy(handle: Long)
     external fun nativeSnapshot(handle: Long): String?
+    external fun nativeNetwork(handle: Long, request: String): String?
     external fun nativeRespond(handle: Long, id: String, accept: Boolean): Boolean
     external fun nativeOffer(handle: Long, device: String, pin: String, manifest: String): String?
     external fun nativeWrite(handle: Long, id: String, data: ByteArray): Boolean
@@ -39,9 +40,29 @@ internal data class Transfer(
     }
 }
 
+internal data class History(val id:String,val name:String,val address:String,val last:Long)
+internal data class NetState(
+    val tcp:String,val udp:String,val actualUdp:Int,val mdns:Boolean,val ip:String,val adapter:String,
+    val tcpError:String,val udpError:String,val history:List<History>,val epoch:Long,val qrAlive:Boolean
+) {
+    companion object {
+        fun decode(n:JSONObject):NetState {
+            val config=n.getJSONObject("config")
+            val nic=n.getJSONArray("selected").optJSONObject(0)
+            val list=n.getJSONArray("history")
+            return NetState(config.getInt("tcp").takeIf { it > 0 }?.toString().orEmpty(), config.getString("udp"),
+                n.optInt("udp",0),config.getBoolean("mdns"),nic?.getString("ip").orEmpty(),nic?.getString("name").orEmpty(),
+                n.optString("tcp_error"),n.optString("udp_error"),
+                List(list.length()){ i->val h=list.getJSONObject(i)
+                    History(h.getString("id"),h.getString("name"),h.getString("address"),h.getLong("last_ms"))
+                },n.getLong("epoch"),n.getBoolean("qr_alive"))
+        }
+    }
+}
+
 internal data class Snapshot(
     val name: String, val pin: String, val port: Int, val warning: String,
-    val devices: List<Device>, val jobs: List<Transfer>
+    val devices: List<Device>, val jobs: List<Transfer>, val net:NetState
 ) {
     companion object {
         private fun JSONArray.objects() = List(length()) { getJSONObject(it) }
@@ -63,7 +84,7 @@ internal data class Snapshot(
             }
             return Snapshot(
                 s.getString("name"), s.getString("pairing_code"), s.optInt("port", 0),
-                if (s.isNull("warning")) "" else s.getString("warning"), devices, jobs
+                if (s.isNull("warning")) "" else s.getString("warning"), devices, jobs, NetState.decode(s.getJSONObject("network"))
             )
         }
     }

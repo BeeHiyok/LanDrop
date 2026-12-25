@@ -4,6 +4,10 @@ mod capacity;
 mod connect;
 mod desk;
 mod destination;
+mod network;
+mod pin;
+#[cfg(windows)]
+mod single;
 mod style;
 #[cfg(test)]
 mod tests;
@@ -23,6 +27,9 @@ use uuid::Uuid;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Dialog {
     Settings,
+    Network,
+    Diagnostic,
+    Manual,
     Pair(Uuid),
     Incoming(Uuid),
 }
@@ -138,6 +145,11 @@ struct App {
     dialog: Option<Dialog>,
     pin: String,
     focus_pin: bool,
+    pair_job: Option<Uuid>,
+    pair_error: String,
+    net: network::Panel,
+    #[cfg(windows)]
+    instance: Option<single::Instance>,
     shown: HashSet<Uuid>,
     notice: Option<(String, Instant)>,
     reveal_activity: bool,
@@ -175,6 +187,11 @@ impl App {
             dialog: None,
             pin: String::new(),
             focus_pin: false,
+            pair_job: None,
+            pair_error: String::new(),
+            net: network::Panel::default(),
+            #[cfg(windows)]
+            instance: None,
             shown: HashSet::new(),
             notice: None,
             reveal_activity: false,
@@ -186,13 +203,20 @@ impl App {
         app
     }
     fn start_web(&mut self) {
+        if self.web.as_ref().is_some_and(WebService::is_running) {
+            return;
+        }
         self.settings = Default::default();
         match WebService::start(self.core.clone()) {
             Ok(service) => {
                 self.web = Some(service);
                 self.web_error = None;
             }
-            Err(err) => self.web_error = Some(format!("Web 启动失败：{err}")),
+            Err(err) => {
+                let why = format!("Web 启动失败：{err}");
+                self.core.record_service(&why);
+                self.web_error = Some(why);
+            }
         }
     }
     fn targets(&self, snapshot: &Snapshot) -> Vec<Target> {
@@ -230,7 +254,13 @@ impl App {
             }
             self.settings.clear_private();
         }
+        if self.dialog == Some(Dialog::Settings) {
+            self.core.revoke_native_link();
+        }
+        self.net.pin.clear();
         self.dialog = None;
+        self.pair_job = None;
+        self.pair_error.clear();
         self.pin.clear();
         self.focus_pin = false;
     }
@@ -239,6 +269,8 @@ impl App {
         self.dialog = Some(Dialog::Settings);
         if let Some(web) = &self.web {
             self.settings.issue(web);
+        } else {
+            self.settings.issue_offline(&self.core);
         }
     }
     fn send(&mut self, t: &Target) {
@@ -274,7 +306,13 @@ impl App {
         };
         self.basket.sending.insert(id, self.basket.revision);
         self.reveal_activity = true;
-        self.close();
+        if self.dialog == Some(Dialog::Pair(t.id)) {
+            self.pair_job = Some(id);
+            self.pin.clear();
+            self.pair_error.clear();
+        } else {
+            self.close();
+        }
     }
     fn decide(&mut self, id: Uuid, accept: bool) {
         if !self.core.accept_transfer(id, accept) {
@@ -285,6 +323,19 @@ impl App {
     }
     fn refresh(&mut self, ctx: &Context, s: &Snapshot, targets: &[Target]) {
         self.poll_destination(ctx);
+        self.network_tick();
+        if let Some(id) = self.pair_job {
+            if let Some(job) = s.transfers.iter().find(|j| j.transfer_id == id) {
+                if job.phase == Phase::Failed {
+                    self.pair_job = None;
+                    self.pin.clear();
+                    self.focus_pin = true;
+                    self.pair_error = job.message.clone();
+                } else if job.phase != Phase::Preparing {
+                    self.close();
+                }
+            }
+        }
         if self.web.as_ref().is_some_and(|w| !w.is_running()) {
             self.web = None;
             self.web_error = Some("Web 服务已中断，请重新启动".into());
@@ -386,11 +437,32 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if self
+            .instance
+            .as_ref()
+            .is_some_and(single::Instance::requested)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
         self.render(ctx);
     }
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    let instance = match single::Instance::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            rfd::MessageDialog::new()
+                .set_title("LanDrop")
+                .set_description(format!("无法检查已有窗口：{e}"))
+                .show();
+            return Ok(());
+        }
+    };
     let app = match App::new() {
         Ok(app) => app,
         Err(e) => {
@@ -414,6 +486,13 @@ fn main() -> eframe::Result<()> {
         },
         Box::new(move |creation| {
             configure(&creation.egui_ctx);
+            #[cfg(windows)]
+            let app = {
+                let mut app = app;
+                instance.attach();
+                app.instance = Some(instance);
+                app
+            };
             Ok(Box::new(app))
         }),
     )

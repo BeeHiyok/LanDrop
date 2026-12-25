@@ -3,6 +3,7 @@ param(
     [ValidateSet("arm64-v8a","x86_64")] [string]$Abi = "arm64-v8a",
     [string]$Toolchain = "stable-x86_64-pc-windows-gnu",
     [string]$Sdk = $env:ANDROID_HOME,
+    [ValidateSet("Release","Debug")] [string]$Variant = "Release",
     [switch]$Offline,
     [switch]$Lint
 )
@@ -19,6 +20,8 @@ $arch = if ($Abi -eq "arm64-v8a") { "aarch64" } else { "x86_64" }
 $triple = "$arch-linux-android"
 $linker = Join-Path $ndk "$($triple)26-clang.cmd"
 $linkerKey = "CARGO_TARGET_$($arch.ToUpperInvariant())_LINUX_ANDROID_LINKER"
+$flagKey="CARGO_TARGET_$($arch.ToUpperInvariant())_LINUX_ANDROID_RUSTFLAGS"
+$oldFlags=[Environment]::GetEnvironmentVariable($flagKey,"Process")
 $oldLinker = [Environment]::GetEnvironmentVariable($linkerKey, "Process")
 $oldSdk = $env:ANDROID_HOME
 $oldRoot = $env:ANDROID_SDK_ROOT
@@ -33,6 +36,7 @@ Push-Location -LiteralPath $root
 try {
     $env:ANDROID_HOME = $env:ANDROID_SDK_ROOT = $Sdk
     [Environment]::SetEnvironmentVariable($linkerKey, $linker, "Process")
+    [Environment]::SetEnvironmentVariable($flagKey,"$oldFlags -Clink-arg=-Wl,-z,max-page-size=16384".Trim(),"Process")
     $target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $root) } else { Join-Path $root "target" }
     $cargoArgs = @("+$Toolchain", "build", "-p", "landrop-ffi", "--lib","--release","--target",$triple,"--locked")
     if ($Offline) { $cargoArgs += "--offline" }
@@ -45,20 +49,21 @@ try {
     Copy-Item -LiteralPath $so -Destination $dest.FullName -Force
     $symbols = & $readelf --dyn-syms --wide $so
     if ($LASTEXITCODE) { throw "Failed to inspect liblandrop_ffi.so" }
-    foreach ($method in "Start","Destroy","Snapshot","Respond","Offer","Write","Cancel") {
+    foreach ($method in "Start","Destroy","Snapshot","Respond","Offer","Write","Cancel","Network") {
         $symbol = "Java_com_landrop_android_Native_native$method"
         if (!($symbols -match "$symbol$")) { throw "Missing JNI entry point: $symbol" }
         Write-Host "JNI OK: $symbol"
     }
     $gradleArgs = @("--no-daemon","--max-workers=4","--console=plain","-PlanDropAbi=$Abi","-PlanDropJni=$($jni.Replace('\','/'))")
     if ($Offline) { $gradleArgs += "--offline" }
-    $gradleArgs += ":app:assembleDebug"
-    if ($Lint) { $gradleArgs += ":app:lintDebug" }
+    $gradleArgs += ":app:assemble$Variant"
+    if ($Lint) { $gradleArgs += ":app:lint$Variant" }
     Set-Location -LiteralPath (Join-Path $root "apps\android")
     Write-Host "> gradlew.bat $gradleArgs"
     & .\gradlew.bat @gradleArgs
     if ($LASTEXITCODE) { throw "Gradle failed: $LASTEXITCODE" }
-    $apk = (Resolve-Path -LiteralPath "app\build\outputs\apk\debug\app-debug.apk").Path
+    $label=$Variant.ToLowerInvariant()
+    $apk = (Resolve-Path -LiteralPath "app\build\outputs\apk\$label\app-$label.apk").Path
     & $signer verify --verbose --print-certs $apk
     if ($LASTEXITCODE) { throw "Signature verification failed: $LASTEXITCODE" }
     $metadata = & $aapt dump badging $apk
@@ -66,10 +71,11 @@ try {
         throw "Unexpected package or ABI"
     }
     $metadata | Where-Object { $_ -match "^(package|native-code|sdkVersion|targetSdkVersion|launchable-activity):" }
-    $output = Join-Path $target "LanDrop-Android-$Abi-debug.apk"
+    $output = Join-Path $target "LanDrop-Android-$Abi-$label.apk"
     Copy-Item -LiteralPath $apk -Destination $output -Force
     Get-FileHash -LiteralPath $output, $so -Algorithm SHA256 | Format-List
 } finally {
+    [Environment]::SetEnvironmentVariable($flagKey,$oldFlags,"Process")
     [Environment]::SetEnvironmentVariable($linkerKey, $oldLinker, "Process")
     $env:ANDROID_HOME = $oldSdk
     $env:ANDROID_SDK_ROOT = $oldRoot

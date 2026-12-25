@@ -1,6 +1,15 @@
 //! Shared LanDrop runtime. Native and Web controls both observe the same
 //! transfer registry. Neither has to consume the other client's messages.
 mod delivery;
+mod direct;
+mod discovery;
+mod network;
+pub use direct::QR_TTL;
+#[cfg(test)]
+use discovery::Replies;
+pub use network::{
+    adapters, bind_error, Adapter, HistoryEntry, NetworkConfig, NetworkStatus, ServicePhase,
+};
 mod files;
 pub use delivery::{Delivery, DownloadKind};
 mod space;
@@ -18,22 +27,17 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
+    sync::Arc,
 };
 use tempfile::TempDir;
 use tokio::{
-    net::{TcpListener, UdpSocket},
     runtime::Runtime,
-    sync::{broadcast, oneshot, watch, Semaphore},
+    sync::{broadcast, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const DISCOVERY_PORT: u16 = 39001;
+pub const DISCOVERY_PORT: u16 = 39001;
 const DISCOVERY_MAGIC: &str = "LANDROP1";
 pub const CHUNK_SIZE: usize = 1024 * 1024;
 const MAX_ACTIVE: usize = 16;
@@ -112,6 +116,7 @@ pub enum Event {
 struct PeerStore {
     trusted: Vec<Uuid>,
     paired: Vec<Uuid>,
+    recent: Vec<HistoryEntry>,
     #[serde(skip)]
     pin: String,
 }
@@ -144,13 +149,14 @@ struct Inner {
     id: Uuid,
     name: String,
     closed: CancellationToken,
+    net: network::Network,
 }
 
 pub struct Core {
     runtime: tokio::runtime::Handle,
     _owner: Option<Runtime>,
     inner: Arc<Inner>,
-    started: AtomicBool,
+    bindings: Mutex<network::Bindings>,
 }
 
 impl Core {
@@ -212,7 +218,7 @@ impl Core {
         Self {
             runtime,
             _owner: None,
-            started: AtomicBool::new(false),
+            bindings: Mutex::default(),
             inner: Arc::new(Inner {
                 events: Mutex::default(),
                 event_tx: broadcast::channel(128).0,
@@ -225,6 +231,7 @@ impl Core {
                 id,
                 name: clean_name(&name),
                 closed: CancellationToken::new(),
+                net: network::Network::default(),
             }),
         }
     }
@@ -301,46 +308,6 @@ impl Core {
         Ok(())
     }
 
-    pub fn start(&self) {
-        self.start_on(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT);
-    }
-
-    /// Bind an isolated endpoint for local peers and integration tests.
-    /// Port zero disables UDP discovery but keeps the TCP listener.
-    pub fn start_on(&self, bind: Ipv4Addr, discovery_port: u16) {
-        let _ = self.start_listener(bind, discovery_port, None);
-    }
-
-    /// Reserve a private discovery socket for a loopback peer. Never release
-    /// the ephemeral port between finding it and handing it to the runtime.
-    pub fn start_isolated(&self) -> Result<SocketAddr> {
-        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-        socket.set_nonblocking(true)?;
-        let addr = socket.local_addr()?;
-        anyhow::ensure!(
-            self.start_listener(Ipv4Addr::LOCALHOST, addr.port(), Some(socket)),
-            "端点已启动或仅支持浏览器连接"
-        );
-        Ok(addr)
-    }
-
-    fn start_listener(
-        &self,
-        bind: Ipv4Addr,
-        discovery_port: u16,
-        reserved: Option<std::net::UdpSocket>,
-    ) -> bool {
-        if self._owner.is_none() || self.started.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-        let inner = self.inner.clone();
-        self.runtime.spawn(async move {
-            if let Err(e) = listen(inner.clone(), bind, discovery_port, reserved).await {
-                push(&inner, Event::Info(format!("监听失败：{e}")));
-            }
-        });
-        true
-    }
     /// Bounded compatibility queue. Use snapshot() to recover after lag.
     pub fn poll_events(&self) -> Vec<Event> {
         let mut log = self.inner.events.lock();
@@ -586,132 +553,6 @@ fn clean_name(name: &str) -> String {
         "LanDrop".into()
     } else {
         clean
-    }
-}
-
-async fn listen(
-    inner: Arc<Inner>,
-    bind: Ipv4Addr,
-    discovery_port: u16,
-    reserved: Option<std::net::UdpSocket>,
-) -> Result<()> {
-    let listener = TcpListener::bind((bind, 0)).await?;
-    let port = listener.local_addr()?.port();
-    if discovery_port != 0 {
-        let discovery = match reserved {
-            Some(socket) => UdpSocket::from_std(socket),
-            None => UdpSocket::bind((bind, discovery_port)).await,
-        };
-        match discovery {
-            Ok(socket) => {
-                tokio::spawn(discover(inner.clone(), socket, port));
-            }
-            Err(e) => push(
-                &inner,
-                Event::Info(format!("发现服务失败，请检查端口 {discovery_port}：{e}")),
-            ),
-        }
-        if !bind.is_loopback() {
-            tokio::spawn(beacon(inner.clone(), port, discovery_port));
-        }
-    }
-    let pairing_code = inner.peers.lock().pin.clone();
-    push(&inner, Event::Ready { port, pairing_code });
-    let slots = Arc::new(Semaphore::new(MAX_ACTIVE));
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            continue;
-        };
-        let inner = inner.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(e) = transfer::incoming(&inner, stream).await {
-                push(&inner, Event::Info(format!("连接失败：{e}")));
-            }
-        });
-    }
-}
-
-fn announcement(inner: &Inner, port: u16) -> String {
-    // Preserve the five-field wire format but never include a pairing PIN.
-    format!("{DISCOVERY_MAGIC}|{}|{}|{port}|", inner.id, inner.name)
-}
-
-/// Some Wi-Fi clients can broadcast but cannot receive broadcasts. A directed
-/// reply from the listening socket makes discovery symmetric. Never reply to
-/// replies, to arbitrary ports, to public addresses or to loopback test peers.
-#[derive(Default)]
-struct Replies(HashMap<Ipv4Addr, std::time::Instant>);
-
-impl Replies {
-    fn target(&mut self, from: SocketAddr, now: std::time::Instant) -> Option<SocketAddr> {
-        let SocketAddr::V4(v4) = from else {
-            return None;
-        };
-        let ip = *v4.ip();
-        if from.port() == DISCOVERY_PORT || !(ip.is_private() || ip.is_link_local()) {
-            return None;
-        }
-        self.0
-            .retain(|_, last| now.duration_since(*last) < Duration::from_secs(2));
-        if self.0.len() >= 128 || self.0.contains_key(&ip) {
-            return None;
-        }
-        self.0.insert(ip, now);
-        Some((ip, DISCOVERY_PORT).into())
-    }
-}
-
-async fn discover(inner: Arc<Inner>, socket: UdpSocket, local_tcp_port: u16) {
-    let mut buf = [0; 2048];
-    let mut replies = Replies::default();
-    let reply = announcement(&inner, local_tcp_port);
-    let lan = socket
-        .local_addr()
-        .is_ok_and(|a| a.port() == DISCOVERY_PORT && !a.ip().is_loopback());
-    while let Ok((n, addr)) = socket.recv_from(&mut buf).await {
-        let Ok(txt) = std::str::from_utf8(&buf[..n]) else {
-            continue;
-        };
-        let parts: Vec<_> = txt.split('|').collect();
-        if parts.len() != 5 || parts[0] != DISCOVERY_MAGIC {
-            continue;
-        }
-        let (Ok(id), Ok(port)) = (Uuid::parse_str(parts[1]), parts[3].parse::<u16>()) else {
-            continue;
-        };
-        if id == inner.id || id.is_nil() || port == 0 {
-            continue;
-        }
-        push(
-            &inner,
-            Event::DeviceFound(DiscoveredDevice {
-                id,
-                name: clean_name(parts[2]),
-                address: SocketAddr::new(addr.ip(), port),
-                pairing_code: String::new(),
-            }),
-        );
-        if lan && parts[4].is_empty() {
-            if let Some(target) = replies.target(addr, std::time::Instant::now()) {
-                let _ = socket.send_to(reply.as_bytes(), target).await;
-            }
-        }
-    }
-}
-
-async fn beacon(inner: Arc<Inner>, port: u16, discovery_port: u16) {
-    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
-        return;
-    };
-    let _ = socket.set_broadcast(true);
-    let msg = announcement(&inner, port);
-    loop {
-        let _ = socket
-            .send_to(msg.as_bytes(), (Ipv4Addr::BROADCAST, discovery_port))
-            .await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 

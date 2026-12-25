@@ -89,7 +89,24 @@ impl App {
                 if let Some(text) = warning {
                     let alert = area(left, y, width, 35.);
                     ui.painter().rect_filled(alert, 9., WHEAT);
-                    label(ui, alert.shrink2(vec2(13., 0.)), text, 13., true, AMBER);
+                    label(
+                        ui,
+                        strip(alert, 13., 17., alert.width() - 130.),
+                        text,
+                        13.,
+                        true,
+                        AMBER,
+                    );
+                    if button(
+                        ui,
+                        centered(alert.right_center() - vec2(57., 0.), 96., 28.),
+                        "reason",
+                        "查看原因",
+                        Kind::Secondary,
+                        None,
+                    ) {
+                        self.open_network(Dialog::Diagnostic);
+                    }
                     y += 47.;
                 }
                 let w = (width - gap) * 0.52;
@@ -136,6 +153,26 @@ impl App {
         } else {
             ("局域网就绪", GREEN, MINT)
         };
+        if button(
+            ui,
+            centered(r.right_center() - vec2(316., 0.), 122., 35.),
+            "net",
+            "网络与端口",
+            Kind::Subtle,
+            Some(Icon::Wifi),
+        ) {
+            self.open_network(Dialog::Network);
+        }
+        if button(
+            ui,
+            centered(r.right_center() - vec2(440., 0.), 105., 35.),
+            "diag",
+            "网络诊断",
+            Kind::Subtle,
+            None,
+        ) {
+            self.open_network(Dialog::Diagnostic);
+        }
         let tag = centered(r.right_center() - vec2(182., 0.), 112., 32.);
         ui.painter().rect_filled(tag, 18., bg);
         ui.painter()
@@ -192,7 +229,10 @@ impl App {
                 },
                 web.urls()[self.settings.endpoint].clone(),
             ),
-            None => ("Web 已停止".into(), "打开连接设置以启动".into()),
+            None => (
+                "Web 已停止  ·  APP 直连".into(),
+                "点击出示本机二维码".into(),
+            ),
         };
         let button_rect = area(card.left(), card.top(), w - 40., card.height());
         let open = hit(ui, button_rect, "qrPanel", "扫码连接", true);
@@ -465,8 +505,28 @@ impl App {
             true,
             INK,
         );
+        if button(
+            ui,
+            area(content.right() - 178., content.top(), 100., 30.),
+            "manual",
+            "手动连接",
+            Kind::Secondary,
+            Some(Icon::Plus),
+        ) {
+            self.open_network(Dialog::Manual);
+        }
+        if button(
+            ui,
+            area(content.right() - 72., content.top(), 72., 30.),
+            "refreshLan",
+            "刷新",
+            Kind::Subtle,
+            Some(Icon::Refresh),
+        ) {
+            self.rescan();
+        }
         let status = if targets.is_empty() {
-            "正在发现局域网设备".into()
+            self.discovery_hint().to_owned()
         } else {
             format!("{} 台可用设备", targets.len())
         };
@@ -494,7 +554,11 @@ impl App {
                 center_text(
                     ui,
                     strip(list, 0., list.height() / 2. + 43., list.width()),
-                    "正在寻找附近设备",
+                    if self.net.scanning() {
+                        "正在寻找附近设备"
+                    } else {
+                        "没有发现附近设备"
+                    },
                     15.,
                     true,
                     INK,
@@ -512,7 +576,7 @@ impl App {
                     },
                     list.width(),
                 ),
-                "请让对方打开 LanDrop 或扫码加入",
+                "请确认处于同一局域网，或扫码、手动连接",
                 13.,
                 false,
                 MUTED,
@@ -539,9 +603,12 @@ impl App {
                     bg,
                     Stroke::new(if picked { 1.6 } else { 1_f32 }, edge),
                 );
-                let mobile = ["Android", "手机", "iPhone", "iPad", "平板"]
-                    .iter()
-                    .any(|key| d.name.contains(key));
+                let mobile = [
+                    "Android", "手机", "iPhone", "iPad", "平板", "HUAWEI", "NOH-", "HONOR",
+                    "Xiaomi",
+                ]
+                .iter()
+                .any(|key| d.name.contains(key));
                 let (symbol, fg, base) = if mobile {
                     (Icon::Phone, GREEN, MINT)
                 } else {
@@ -558,7 +625,11 @@ impl App {
                     ui,
                     strip(cell, 62., 19., cell.width() - 106.),
                     &d.name,
-                    14.,
+                    if d.name.chars().count() > 16 {
+                        12.5
+                    } else {
+                        14.
+                    },
                     true,
                     INK,
                 );

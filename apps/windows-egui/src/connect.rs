@@ -28,13 +28,22 @@ impl Settings {
             .ok()
             .map(|q| (q, Instant::now() + ttl));
     }
-    fn paint_qr(&mut self, ui: &mut Ui, r: Rect, web: &WebService) {
+    pub fn issue_offline(&mut self, core: &Core) {
+        self.qr = core
+            .network_status()
+            .selected
+            .first()
+            .and_then(|a| core.issue_native_link(a.ip, None).ok())
+            .and_then(|link| QrCode::new(link.as_bytes()).ok())
+            .map(|q| (q, Instant::now() + landrop_core::QR_TTL));
+    }
+    fn paint_qr(&mut self, ui: &mut Ui, r: Rect, web: Option<&WebService>, core: &Core) {
         let qr_center = r.center_top() + vec2(0., 102.);
         ui.painter().rect(r, 16., BG, Stroke::new(1_f32, BORDER));
-        let active = self
-            .qr
-            .as_ref()
-            .filter(|(_, until)| *until > Instant::now() && web.link_available());
+        let active = self.qr.as_ref().filter(|(_, until)| {
+            *until > Instant::now()
+                && web.map_or_else(|| core.link_available(), WebService::link_available)
+        });
         let desc = if let Some((qr, until)) = active {
             // Integer physical pixels, with a mandatory four-module quiet zone.
             let ppp = ui.ctx().pixels_per_point();
@@ -97,7 +106,11 @@ impl Settings {
             Kind::Secondary,
             Some(Icon::Refresh),
         ) {
-            self.issue(web);
+            if let Some(w) = web {
+                self.issue(w);
+            } else {
+                self.issue_offline(core);
+            }
         }
     }
 }
@@ -112,7 +125,8 @@ impl App {
     ) {
         let (w, h) = match dialog {
             Dialog::Settings => (642., 486.),
-            Dialog::Pair(_) => (436., 285.),
+            Dialog::Pair(_) => (452., 310.),
+            Dialog::Manual | Dialog::Diagnostic | Dialog::Network => (664., 500.),
             Dialog::Incoming(_) => (490., 365.),
         };
         let screen = ctx.screen_rect();
@@ -132,6 +146,9 @@ impl App {
                 let rect = box_rect.shrink(24.);
                 match dialog {
                     Dialog::Settings => self.connection(ui, rect, s),
+                    Dialog::Manual => self.manual_dialog(ui, rect),
+                    Dialog::Network => self.network_dialog(ui, rect),
+                    Dialog::Diagnostic => self.diagnostic_dialog(ui, rect, s),
                     Dialog::Pair(id) => {
                         if let Some(target) = targets.iter().find(|t| t.id == id) {
                             self.pair(ui, rect, target)
@@ -177,7 +194,11 @@ impl App {
             ui,
             strip(r, 53., 19., r.width() - 97.),
             &format!("连接到 {}", t.name),
-            19.,
+            if t.name.chars().count() > 14 {
+                15.
+            } else {
+                19.
+            },
             true,
             INK,
         );
@@ -190,23 +211,36 @@ impl App {
             MUTED,
         );
         let input = area(r.left(), r.top() + 96., r.width(), 51.);
-        let field = ui.put(
-            input,
-            TextEdit::singleline(&mut self.pin)
-                .id_salt("pin")
-                .font(font(23., true))
-                .horizontal_align(Align::Center)
-                .hint_text("000000")
-                .char_limit(6)
-                .margin(vec2(10., 9.)),
-        );
-        if self.focus_pin {
-            field.request_focus();
-            self.focus_pin = false;
+        let enter = pin::cells(ui, input, "outgoing", &mut self.pin, &mut self.focus_pin);
+        let ready = self.pin.len() == 6 && self.pair_job.is_none();
+        if self.pair_job.is_some() {
+            label(
+                ui,
+                strip(r, 0., 176., r.width()),
+                "正在验证配对码…",
+                13.,
+                false,
+                MUTED,
+            );
+        } else if !self.pair_error.is_empty() {
+            label(
+                ui,
+                strip(r, 0., 176., r.width()),
+                &self.pair_error,
+                13.,
+                true,
+                RED,
+            );
+        } else {
+            label(
+                ui,
+                strip(r, 0., 176., r.width()),
+                "可粘贴六位数字 · Enter 确认 · Esc 关闭",
+                12.5,
+                false,
+                MUTED,
+            );
         }
-        self.pin.retain(|c| c.is_ascii_digit());
-        let ready = self.pin.len() == 6;
-        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let confirm = button(
             ui,
             area(r.left(), r.bottom() - 44., r.width(), 44.),
@@ -336,7 +370,7 @@ impl App {
         label(
             ui,
             strip(r, 0., 48., r.width()),
-            "手机打开相机扫码，或在同一局域网的浏览器输入 Web 地址和访问令牌。",
+            "LanDrop 扫码可直接配对，系统相机扫码打开网页。收到文件时仍需手动确认。",
             13.5,
             false,
             MUTED,
@@ -399,15 +433,40 @@ impl App {
             } else {
                 "Web 已停止"
             };
-            center_text(ui, strip(r, 0., 152., r.width()), title, 18., true, INK);
+            let qr = area(r.left(), r.top() + 73., 212., 265.);
+            self.settings.paint_qr(ui, qr, None, &self.core);
+            let note = area(r.left() + 234., r.top(), r.width() - 234., 330.);
+            center_text(
+                ui,
+                strip(note, 0., 130., note.width()),
+                title,
+                18.,
+                true,
+                INK,
+            );
+            center_text(
+                ui,
+                strip(note, 0., 200., note.width()),
+                "左侧二维码仅供 LanDrop APP 使用",
+                13.,
+                true,
+                BLUE,
+            );
             let reason = self
                 .web_error
                 .as_deref()
                 .unwrap_or("电脑仍可发现其他 LanDrop 设备并直接收发文件。");
-            center_text(ui, strip(r, 0., 187., r.width()), reason, 13., false, MUTED);
+            center_text(
+                ui,
+                strip(note, 0., 165., note.width()),
+                reason,
+                13.,
+                false,
+                MUTED,
+            );
             if button(
                 ui,
-                centered(r.center_top() + vec2(0., 246.), 180., 42.),
+                centered(note.center_top() + vec2(0., 246.), 180., 42.),
                 "startWeb",
                 "启动 Web 服务",
                 Kind::Primary,
@@ -430,7 +489,7 @@ impl App {
         );
         let settings = &mut self.settings;
         let qr = area(r.left(), r.top() + 73., 212., 265.);
-        settings.paint_qr(ui, qr, web);
+        settings.paint_qr(ui, qr, Some(web), &self.core);
         let controls = area(qr.right() + 21., qr.top(), r.width() - 233., qr.height());
         let w = controls.width();
         let x = controls.left();
@@ -573,6 +632,7 @@ impl App {
                 settings.clear_private();
                 if action == Action::Stop {
                     self.web = None;
+                    settings.issue_offline(&self.core);
                     notice = Some("Web 已停止，局域网传输仍可用");
                 } else if let Some(web) = &mut self.web {
                     web.rotate_token();

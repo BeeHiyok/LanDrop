@@ -95,7 +95,7 @@ async fn control(reader: &mut (impl AsyncRead + Unpin)) -> Result<Message> {
     control_after_first(reader, first).await
 }
 
-fn prepare_tcp(stream: &TcpStream) -> Result<()> {
+pub(super) fn prepare_tcp(stream: &TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
     // Probe a silently vanished Wi-Fi peer without imposing an application
     // timeout on a live user or sending any new LAN protocol frames.
@@ -111,12 +111,12 @@ fn prepare_tcp(stream: &TcpStream) -> Result<()> {
     Ok(())
 }
 
-async fn next(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Message> {
+pub(super) async fn next(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Message> {
     timeout(IO_TIMEOUT, read(reader, limit))
         .await
         .context("等待对方数据超时")?
 }
-async fn write(writer: &mut (impl AsyncWrite + Unpin), msg: &Message) -> Result<()> {
+pub(super) async fn write(writer: &mut (impl AsyncWrite + Unpin), msg: &Message) -> Result<()> {
     timeout(IO_TIMEOUT, writer.write_all(&encode(msg)?))
         .await
         .context("写入网络超时")?
@@ -143,13 +143,22 @@ type Stream = Box<dyn Channel>;
 pub(super) async fn incoming(inner: &Inner, stream: TcpStream) -> Result<()> {
     prepare_tcp(&stream)?;
     let port = stream.local_addr()?.port();
-    incoming_stream(inner, Box::new(stream), port, false).await
+    let ip = stream.peer_addr()?.ip();
+    incoming_stream(inner, Box::new(stream), port, Some(ip)).await
 }
 
-async fn incoming_stream(inner: &Inner, mut stream: Stream, port: u16, local: bool) -> Result<()> {
+async fn incoming_stream(
+    inner: &Inner,
+    mut stream: Stream,
+    port: u16,
+    ip: Option<std::net::IpAddr>,
+) -> Result<()> {
+    let local = ip.is_none();
     ensure!(!inner.closed.is_cancelled(), "浏览器已断开");
     let Message::Hello {
-        device_id, name, ..
+        device_id,
+        name,
+        port: peer_port,
     } = next(&mut stream, SMALL).await?
     else {
         bail!("缺少设备信息")
@@ -164,12 +173,39 @@ async fn incoming_stream(inner: &Inner, mut stream: Stream, port: u16, local: bo
         },
     )
     .await?;
-    let Message::PairRequest { code } = next(&mut stream, SMALL).await? else {
-        bail!("缺少配对请求")
+    let remote = ip.map(|ip| DiscoveredDevice {
+        id: device_id,
+        name: clean_name(&name),
+        address: (ip, peer_port).into(),
+        pairing_code: String::new(),
+    });
+    let code = match next(&mut stream, SMALL).await? {
+        Message::PairRequest { code } => code,
+        Message::Goodbye if !local => return Ok(()),
+        Message::Connect { proof } if !local => {
+            let ok = super::direct::inbound(inner, remote.context("缺少来源地址")?, proof);
+            let reply = if ok {
+                Message::PairAccepted
+            } else {
+                Message::PairRejected
+            };
+            write(&mut stream, &reply).await?;
+            return Ok(());
+        }
+        _ => bail!("缺少配对请求"),
     };
-    if !super::authorize(inner, device_id, &code, local) {
+    let permitted = ip.is_none_or(|addr| inner.net.attempts.lock().permit(addr));
+    if !permitted || !super::authorize(inner, device_id, &code, local) {
         write(&mut stream, &Message::PairRejected).await?;
         return Ok(());
+    }
+    if let Some(dev) = remote {
+        inner.net.attempts.lock().success(dev.address.ip());
+        inner.net.view.lock().last_tcp = format!("收到来自 {} 的连接", dev.address.ip());
+        if dev.address.port() != 0 {
+            super::direct::remember_history(inner, &dev);
+            push(inner, Event::DeviceFound(dev));
+        }
     }
     write(&mut stream, &Message::PairAccepted).await?;
     let Message::Offer {
@@ -477,7 +513,7 @@ pub(super) async fn send(
             ensure!(!recipient.closed.is_cancelled(), "浏览器已断开");
             let (client, server) = tokio::io::duplex(256 * 1024);
             tokio::spawn(async move {
-                if let Err(error) = incoming_stream(&recipient, Box::new(server), 0, true).await {
+                if let Err(error) = incoming_stream(&recipient, Box::new(server), 0, None).await {
                     push(&recipient, Event::Info(format!("本机传输中断：{error}")));
                 }
             });
@@ -486,16 +522,24 @@ pub(super) async fn send(
             let tcp = timeout(Duration::from_secs(12), TcpStream::connect(device.address))
                 .await
                 .context("连接设备超时")?
-                .context("无法连接设备，请检查网络和防火墙")?;
+                .map_err(|e| {
+                    inner.net.view.lock().last_tcp = format!("连接 {} 失败：{e}", device.address);
+                    anyhow!("无法连接设备，请检查网络和防火墙：{e}")
+                })?;
             prepare_tcp(&tcp)?;
             Box::new(tcp)
+        };
+        let local_port = if direct {
+            0
+        } else {
+            inner.model.lock().port.unwrap_or_default()
         };
         write(
             &mut stream,
             &Message::Hello {
                 device_id: inner.id,
                 name: inner.name.clone(),
-                port: 0,
+                port: local_port,
             },
         )
         .await?;
@@ -514,13 +558,25 @@ pub(super) async fn send(
         write(
             &mut stream,
             &Message::PairRequest {
-                code: device.pairing_code,
+                code: device.pairing_code.clone(),
             },
         )
         .await?;
         let paired = matches!(next(&mut stream, SMALL).await?, Message::PairAccepted);
         if !direct {
             remember(inner, device.id, paired);
+            if paired {
+                super::direct::remember_history(inner, &device);
+            }
+            inner.net.view.lock().last_tcp = format!(
+                "已连接 {} · {}",
+                device.address,
+                if paired {
+                    "配对通过"
+                } else {
+                    "配对被拒绝"
+                }
+            );
         }
         ensure!(paired, "配对失败，请核对对方的六位配对码");
         let acknowledge = direct || (!peer.is_nil() && port != 0);

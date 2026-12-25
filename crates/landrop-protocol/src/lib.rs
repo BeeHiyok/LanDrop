@@ -52,6 +52,18 @@ pub enum Message {
     TransferDone {
         transfer_id: Uuid,
     },
+    // 0.3 additions are appended; no existing discriminant is renumbered.
+    // Neither branch can offer a file. Each ends the control connection.
+    Goodbye,
+    Connect {
+        proof: LinkProof,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum LinkProof {
+    Pin(String),
+    Ticket(String),
 }
 
 pub fn encode(message: &Message) -> io::Result<Vec<u8>> {

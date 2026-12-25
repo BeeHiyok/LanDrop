@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+if-addrs = "0.14"
+mdns-sd = { version = "0.17.2", default-features = false }
 anyhow = "1"
 fs2 = "0.4.3"
 landrop-protocol = { path = "../landrop-protocol" }

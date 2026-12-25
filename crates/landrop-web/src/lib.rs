@@ -39,7 +39,7 @@ const JS: &str = include_str!("../../../apps/web/static/app.js");
 #[derive(Clone)]
 struct WebState {
     core: Arc<Core>,
-    network: Arc<Network>,
+    network: Arc<parking_lot::RwLock<Network>>,
     access: Arc<Mutex<Access>>,
     limits: Arc<parking_lot::RwLock<files::Limits>>,
     offer_slots: Arc<Semaphore>,
@@ -63,6 +63,7 @@ impl BrowserDevice {
 
 pub struct WebService {
     address: SocketAddr,
+    urls: Vec<String>,
     token: String,
     state: WebState,
     shutdown: CancellationToken,
@@ -71,17 +72,34 @@ pub struct WebService {
 
 impl WebService {
     pub fn start(core: Arc<Core>) -> anyhow::Result<Self> {
-        let capacity = Capacity::load(&core)?;
-        Self::start_with(core, capacity.checked()?)
+        let cfg = core.network_config();
+        Self::start_on(core, &cfg)
     }
+    pub fn start_on(core: Arc<Core>, cfg: &landrop_core::NetworkConfig) -> anyhow::Result<Self> {
+        let capacity = Capacity::load(&core)?;
+        Self::serve(core, capacity.checked()?, cfg)
+    }
+    #[cfg(test)]
     fn start_with(core: Arc<Core>, limits: files::Limits) -> anyhow::Result<Self> {
-        let listener = TcpListener::bind(("0.0.0.0", 0))?;
+        let cfg = core.network_config();
+        Self::serve(core, limits, &cfg)
+    }
+    fn serve(
+        core: Arc<Core>,
+        limits: files::Limits,
+        cfg: &landrop_core::NetworkConfig,
+    ) -> anyhow::Result<Self> {
+        let listener = TcpListener::bind(("0.0.0.0", cfg.http)).map_err(|e| {
+            anyhow::anyhow!(landrop_core::bind_error("网页服务 HTTP", cfg.http, &e))
+        })?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let token = access::random_key();
+        let network = Network::new(address.port(), cfg);
+        let urls = network.urls.clone();
         let state = WebState {
             core,
-            network: Arc::new(Network::new(address.port())),
+            network: Arc::new(parking_lot::RwLock::new(network)),
             access: Arc::new(Mutex::new(Access::new(token.clone()))),
             limits: Arc::new(parking_lot::RwLock::new(limits)),
             // Bound retained manifests before admission. Every admitted job
@@ -123,8 +141,12 @@ impl WebService {
                 });
                 runtime.shutdown_timeout(Duration::from_secs(2));
             })?;
+        state
+            .core
+            .record_service(format!("Web HTTP 监听 {address}"));
         Ok(Self {
             address,
+            urls,
             token,
             state,
             shutdown,
@@ -146,10 +168,18 @@ impl WebService {
         Ok(())
     }
     pub fn url(&self) -> String {
-        self.state.network.urls[0].clone()
+        self.urls[0].clone()
     }
     pub fn urls(&self) -> &[String] {
-        &self.state.network.urls
+        &self.urls
+    }
+    /// Update allowed Host headers and subnet checks without dropping any
+    /// already accepted upload or download on a still connected adapter.
+    pub fn refresh_network(&mut self) {
+        let network = Network::new(self.address.port(), &self.state.core.network_config());
+        self.urls = network.urls.clone();
+        *self.state.network.write() = network;
+        self.revoke_link();
     }
     pub fn token(&self) -> &str {
         &self.token
@@ -183,6 +213,7 @@ impl WebService {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
     pub fn rotate_token(&mut self) {
+        self.revoke_link();
         self.token = access::random_key();
         self.state.access.lock().reset(self.token.clone());
     }
@@ -190,23 +221,41 @@ impl WebService {
     /// master credential or a query string. The browser erases it on load.
     pub fn issue_link(&self, endpoint: usize) -> (String, Duration) {
         let url = self.urls().get(endpoint).unwrap_or(&self.urls()[0]);
-        (
-            format!("{url}/#join={}", self.state.access.lock().ticket()),
-            access::QR_TTL,
-        )
+        let mut access = self.state.access.lock();
+        access.revoke_ticket(&self.state.core);
+        let key = access.ticket();
+        let mut link = format!("{url}/#join={key}");
+        if let Some(addr) = url
+            .strip_prefix("http://")
+            .and_then(|s| s.parse::<std::net::SocketAddrV4>().ok())
+        {
+            if let Ok(uri) = self.state.core.issue_native_link(*addr.ip(), Some(&key)) {
+                if let Some((_, native)) = uri.split_once('#') {
+                    link.push('&');
+                    link.push_str(native);
+                    access.combined = true;
+                }
+            }
+        }
+        (link, access::QR_TTL)
     }
     pub fn revoke_link(&self) {
-        self.state.access.lock().revoke_ticket();
+        self.state.access.lock().revoke_ticket(&self.state.core);
     }
     pub fn link_available(&self) -> bool {
-        self.state.access.lock().has_ticket()
+        let a = self.state.access.lock();
+        a.has_ticket() && (!a.combined || self.state.core.link_available())
     }
     pub fn stop(&mut self) {
         if let Some(thread) = self.thread.take() {
+            self.revoke_link();
             self.state.access.lock().reset(String::new());
             self.shutdown.cancel();
             let _ = thread.join();
             self.token.clear();
+            self.state
+                .core
+                .record_service(format!("Web HTTP 已停止 {}", self.address));
         }
     }
 }
@@ -333,7 +382,7 @@ impl WebState {
             .sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
         View {
             authenticated: true,
-            web_url: self.network.urls[0].clone(),
+            web_url: self.network.read().urls[0].clone(),
             core,
             browser: BrowserDevice::from_peer(&session.peer),
             limits: *self.limits.read(),

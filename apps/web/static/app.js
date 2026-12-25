@@ -649,11 +649,16 @@
     const d = target();
     if (!d || s.upload || !s.connected) return;
     if (d.paired || preview) {upload('');return;}
+    $('pairingSubmit').disabled = true;
     $('pairingDeviceName').textContent = d.name;
     $('pairingCode').value = '';
     message('pairingError','');
     $('pairingDialog').showModal();
     $('pairingCode').focus();
+  };
+  $('pairingCode').oninput = (ev) => {
+    ev.target.value = ev.target.value.replace(/[^0-9]/g,'').slice(0,6);
+    $('pairingSubmit').disabled = ev.target.value.length !== 6;
   };
   $('pairingForm').onsubmit = (ev) => {
     ev.preventDefault();
@@ -879,7 +884,7 @@
     $('preview').hidden = false;
     $('previewIncoming').onclick = () => previewJob('Android 手机',true);
     status('界面预览','online');
-    snapshot({...empty(),name:'预览电脑',pairing_code:'000000',devices:previewDevices});
+    snapshot({...empty(),name:'预览电脑',pairing_code:'—',devices:previewDevices});
   } else {
     const secret = new URLSearchParams(location.hash.slice(1)).get('join');
     if (location.hash) history.replaceState(null,'',location.pathname);

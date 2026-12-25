@@ -193,16 +193,20 @@ fn drop_pair_wrong_code_retry_and_cancel_from_native_widgets() {
         events: vec![Event::Text(bad.into())],
         ..Default::default()
     });
+    assert_eq!(h.app.pin.len(), 6, "typed six digits");
     h.click("确认并发送");
     let id = h.app.core.snapshot().transfers[0].transfer_id;
     phase(&h.app.core, id, Phase::Failed);
     h.idle();
     assert_eq!(h.app.basket.items.len(), 1);
-    h.click("发送到 书房电脑");
+    assert_eq!(h.app.dialog, Some(Dialog::Pair(peer.device_id())));
+    assert!(h.app.pair_error.contains("配对失败"));
+    assert!(h.app.pin.is_empty());
     h.frame(RawInput {
         events: vec![Event::Text(peer.pairing_code())],
         ..Default::default()
     });
+    assert_eq!(h.app.pin.len(), 6, "typed retry");
     h.click("确认并发送");
     let id = h.app.core.snapshot().transfers[0].transfer_id;
     phase(&peer, id, Phase::Pending);

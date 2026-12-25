@@ -6,7 +6,6 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use if_addrs::IfAddr;
 use landrop_core::Core;
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -21,7 +20,7 @@ use uuid::Uuid;
 
 const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
 const MAX_SESSIONS: usize = 16;
-pub(super) const QR_TTL: Duration = Duration::from_secs(90);
+pub(super) use landrop_core::QR_TTL;
 
 pub(super) struct Network {
     pub urls: Vec<String>,
@@ -31,42 +30,17 @@ pub(super) struct Network {
 }
 
 impl Network {
-    pub fn new(port: u16) -> Self {
-        let mut interfaces = Vec::new();
-        for ifc in if_addrs::get_if_addrs().unwrap_or_default() {
-            let IfAddr::V4(addr) = ifc.addr else { continue };
-            let ip = addr.ip;
-            if !ip.is_private() || addr.prefixlen == 0 {
-                continue;
-            }
-            let name = ifc.name.to_ascii_lowercase();
-            let virtual_nic = [
-                "vethernet",
-                "virtual",
-                "vmware",
-                "docker",
-                "wsl",
-                "vpn",
-                "tunnel",
-                "zerotier",
-            ]
+    pub fn new(port: u16, cfg: &landrop_core::NetworkConfig) -> Self {
+        let subnets: Vec<_> = cfg
+            .chosen(&landrop_core::adapters())
+            .into_iter()
+            .map(|nic| (nic.ip, nic.mask))
+            .collect();
+        let mut urls: Vec<_> = subnets
             .iter()
-            .any(|s| name.contains(s));
-            interfaces.push((virtual_nic, ip, addr.netmask));
-        }
-        interfaces.sort_unstable_by_key(|(virtual_nic, ip, _)| {
-            (*virtual_nic, ip.octets()[0] != 192, *ip)
-        });
-        interfaces.dedup_by_key(|(_, ip, _)| *ip);
-        let mut urls: Vec<_> = interfaces
-            .iter()
-            .map(|(_, ip, _)| format!("http://{ip}:{port}"))
+            .map(|(ip, _)| format!("http://{ip}:{port}"))
             .collect();
         urls.push(format!("http://127.0.0.1:{port}"));
-        let subnets = interfaces
-            .into_iter()
-            .map(|(_, ip, mask)| (ip, mask))
-            .collect();
         Self {
             urls,
             subnets,
@@ -81,7 +55,7 @@ impl Network {
         let IpAddr::V4(v4) = ip else {
             return false;
         };
-        v4.is_private()
+        (v4.is_private() || v4.is_link_local())
             && self.subnets.iter().any(|(host, mask)| {
                 let mask = u32::from(*mask);
                 u32::from(v4) & mask == u32::from(*host) & mask
@@ -168,6 +142,7 @@ impl Drop for StreamGuard {
 pub(super) struct Access {
     token: String,
     ticket: Option<(String, Instant)>,
+    pub combined: bool,
     sessions: HashMap<String, Session>,
 }
 
@@ -176,16 +151,23 @@ impl Access {
         Self {
             token,
             ticket: None,
+            combined: false,
             sessions: HashMap::new(),
         }
     }
     pub fn ticket(&mut self) -> String {
         let secret = Uuid::new_v4().simple().to_string();
+        self.combined = false;
         self.ticket = Some((secret.clone(), Instant::now() + QR_TTL));
         secret
     }
-    pub fn revoke_ticket(&mut self) {
-        self.ticket = None;
+    pub fn revoke_ticket(&mut self, core: &Core) {
+        if let Some((key, _)) = self.ticket.take() {
+            if self.combined {
+                core.claim_web_link(&key);
+            }
+        }
+        self.combined = false;
     }
     pub fn has_ticket(&self) -> bool {
         self.ticket
@@ -239,6 +221,10 @@ impl Access {
         if key.is_empty() || !(key == self.token || one_time) {
             return Err(ApiError::unauthorized("访问令牌不正确，或二维码已失效"));
         }
+        if one_time && self.combined && !host.claim_web_link(key) {
+            self.ticket = None;
+            return Err(ApiError::unauthorized("二维码已使用或过期，请刷新"));
+        }
         // Re-scanning on a logged-in browser must not discard pending downloads.
         if let Some(s) = self.session(old) {
             if one_time {
@@ -289,11 +275,12 @@ fn validate(state: &WebState, req: &mut Request) -> ApiResult<()> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let origin = headers.get(header::ORIGIN);
-    if !state.network.valid_host(host)
+    let network = state.network.read();
+    if !network.valid_host(host)
         || !req
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|a| state.network.permits(a.0.ip()))
+            .is_some_and(|a| network.permits(a.0.ip()))
     {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
@@ -318,7 +305,7 @@ fn validate(state: &WebState, req: &mut Request) -> ApiResult<()> {
         let session = state
             .access
             .lock()
-            .session(cookie(headers, &state.network.cookie))
+            .session(cookie(headers, &network.cookie))
             .ok_or_else(|| ApiError::unauthorized("请使用电脑端的 Web 访问令牌连接"))?;
         req.extensions_mut().insert(session);
     }
@@ -366,7 +353,7 @@ pub(super) async fn login(
         .and_then(|s| s.strip_prefix("Bearer "))
         .or_else(|| body.as_ref().map(|j| j.token.as_str()))
         .unwrap_or("");
-    let name = &state.network.cookie;
+    let name = &state.network.read().cookie.clone();
     let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -405,7 +392,7 @@ pub(super) async fn logout(
     state.access.lock().logout(&s.key);
     let value = format!(
         "{}=; Path=/api; HttpOnly; SameSite=Strict; Max-Age=0",
-        state.network.cookie
+        state.network.read().cookie
     );
     (
         [(header::SET_COOKIE, value)],

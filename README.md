@@ -2,7 +2,7 @@
 
 LanDrop 是一个面向可信局域网的 Windows / Android 文件传输项目。它使用 Rust 共享协议与传输核心，Windows 端使用 egui，Android 端使用 Kotlin + Compose/MIUIX，并预留 JNI 接入 Rust 核心。
 
-> **当前状态（2026-12-21）**：Windows 端可以编译、启动并运行局域网发现与文件传输；共享核心包含接收确认、进度、取消、路径安全检查和已配对设备持久化。Android 工程已经搭好 JNI/Gradle/Compose 骨架，但本机没有 Android SDK、JDK、Gradle 和 NDK，因此尚未生成 APK，也没有完成真实 Android 双设备验收。
+> **当前状态（2026-12-25，0.3.0）**：Windows 与 Android 端均已编译；核心包含双向 UDP/定向发现、mDNS 辅助发现、端口诊断、单实例、二维码/IP 直连、接收确认、进度、取消、路径安全检查和已配对设备持久化。ARM64 APK 已在 HUAWEI NOH-AL10 上完成 PC→手机、手机→PC Wi-Fi 实传与 SHA-256 校验。
 
 ## 已实现
 
@@ -87,7 +87,7 @@ Set-Location apps\android
 .\gradlew assembleDebug
 ```
 
-本项目当前没有声称已经生成 APK；需要补齐 Android 工具链后再进行构建和真机验收。
+0.3.0 交付包已包含 ARM64 APK；docs/android-build.md 仍记录可复现构建步骤。
 
 ## 协议与安全边界
 

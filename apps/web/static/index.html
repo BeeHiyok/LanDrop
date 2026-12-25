@@ -130,9 +130,9 @@
       <h2 id="pairHeading">连接到 <span id="pairingDeviceName"></span></h2>
       <p>首次发送时，请输入对方「连接设置」中的六位配对码。</p>
       <label for="pairingCode">设备配对码</label>
-      <input id="pairingCode" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required placeholder="000000" autocomplete="one-time-code">
+      <input id="pairingCode" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required autocomplete="one-time-code">
       <p class="error" id="pairingError" role="alert" hidden></p>
-      <button id="pairingSubmit" class="primary wide">确认并发送</button>
+      <button id="pairingSubmit" disabled class="primary wide">确认并发送</button>
     </form>
   </dialog>
   <dialog id="settingsDialog" aria-labelledby="settingsTitle">
