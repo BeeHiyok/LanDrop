@@ -10,6 +10,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.io.IOException
+import java.io.File
+import java.util.UUID
 
 private const val BLOCK = 1024 * 1024
 private const val MAX_ITEMS = 32768
@@ -143,4 +145,48 @@ internal suspend fun ContentResolver.sendApproved(handle: Long, id: String, sele
     }
     currentCoroutineContext().ensureActive()
     if (!Native.nativeWrite(handle, id, ByteArray(0))) throw TransferEnded()
+}
+
+/** Materialize SAF documents once so the Rust sender can reopen/seek them
+ * after a Wi-Fi reconnect. The cache is private app storage and is never
+ * exposed as a received file; the transfer manifest still contains only the
+ * user-selected relative names. */
+internal suspend fun ContentResolver.cacheSelection(cacheRoot: File, selection: Selection): File {
+    val root = File(cacheRoot, "landrop-out-${UUID.randomUUID()}")
+    require(root.mkdirs()) { "无法创建发送缓存" }
+    try {
+        for (entry in selection.entries) {
+            currentCoroutineContext().ensureActive()
+            val destination = File(root, entry.path)
+            if (entry.directory) {
+                require(destination.mkdirs() || destination.isDirectory) { "无法创建发送目录" }
+                continue
+            }
+            destination.parentFile?.let { require(it.mkdirs() || it.isDirectory) }
+            val input = openInputStream(entry.uri) ?: throw IOException("无法打开源文件")
+            input.use { source ->
+                destination.outputStream().use { target ->
+                    val buffer = ByteArray(BLOCK)
+                    var total = 0L
+                    while (total < entry.bytes) {
+                        currentCoroutineContext().ensureActive()
+                        val wanted = minOf(buffer.size.toLong(), entry.bytes - total).toInt()
+                        var read = 0
+                        while (read < wanted) {
+                            val n = source.read(buffer, read, wanted - read)
+                            if (n <= 0) throw SourceChanged()
+                            read += n
+                        }
+                        target.write(buffer, 0, read)
+                        total += read
+                    }
+                    if (source.read() != -1) throw SourceChanged()
+                }
+            }
+        }
+        return root
+    } catch (error: Throwable) {
+        root.deleteRecursively()
+        throw error
+    }
 }

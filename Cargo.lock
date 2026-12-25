@@ -1962,7 +1962,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "landrop-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "fs2",
@@ -1981,7 +1981,7 @@ dependencies = [
 
 [[package]]
 name = "landrop-ffi"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "jni 0.21.1",
@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "landrop-protocol"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bincode",
  "serde",
@@ -2006,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "landrop-web"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "landrop-windows"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "dirs",

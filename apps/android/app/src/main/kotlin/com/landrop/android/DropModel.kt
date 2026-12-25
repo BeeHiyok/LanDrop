@@ -99,6 +99,7 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
     private var listing: Job? = null
     private var dismissed = emptySet<String>()
     private var exportSource: File? = null
+    private val cachedSources = mutableMapOf<String, File>()
 
     var page by mutableStateOf(Page.Send)
         private set
@@ -181,6 +182,7 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
             producing?.cancel()
             producing = null
             TransferService.cancel(id)
+            cachedSources.remove(id)?.deleteRecursively()
             sendingId = null
             if (job?.phase == "completed") selection = null
             val retry=requestedPin
@@ -192,8 +194,8 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
             }
         } else if (job.phase == "transferring" && producing == null) {
             val batch = selection ?: return cancel(id)
-            // SAF reads live in the foreground service, not viewModelScope.
-            // Activity recreation/backgrounding therefore does not cancel the producer.
+            // Legacy stream uploads are pumped by the foreground service. New
+            // sends use the repeatable private cache and do not enter here.
             TransferService.submit(getApplication(), handle, id, batch)
             producing = Job()
         }
@@ -344,15 +346,28 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
         error = ""
         viewModelScope.launch {
             try {
+                val cached = withContext(Dispatchers.IO) {
+                    resolver.cacheSelection(getApplication<Application>().cacheDir, batch)
+                }
                 val reply = withContext(Dispatchers.IO) {
-                    Native.nativeOffer(handle, deviceId, pin, batch.manifest())?.let { JSONObject(it) }
+                    Native.nativeOfferCached(handle, deviceId, pin, cached.absolutePath)
+                        ?.let { JSONObject(it) }
                 }
                 if (reply == null || !reply.has("transfer_id")) {
+                    cached.deleteRecursively()
                     error = reply?.optString("error") ?: "未能提交发送请求"
                 } else {
                     sendingId = reply.getString("transfer_id")
+                    cachedSources[sendingId!!] = cached
+                    // The Rust core owns a repeatable disk source now; no SAF
+                    // producer is tied to the Activity lifecycle.
+                    producing = Job()
                     show(Page.Transfers)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.message ?: "无法准备发送缓存"
             } finally { submitting = false }
         }
     }

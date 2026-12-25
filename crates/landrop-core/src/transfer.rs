@@ -9,7 +9,7 @@ use landrop_protocol::{decode, encode, FileEntry, Message, MAX_FRAME_SIZE};
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     fs,
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     sync::oneshot,
     time::timeout,
@@ -229,7 +229,13 @@ async fn incoming_stream(
             return Err(e);
         }
     };
-    let (rx, cancel) = register(inner, id)?;
+    let checkpoint_path =
+        super::resume::ResumeCheckpoint::checkpoint_path(&inner.download_dir.lock(), id);
+    let resume_available = super::resume::ResumeCheckpoint::load(&checkpoint_path)
+        .ok()
+        .is_some_and(|c| c.matches(id, &files))
+        || inner.model.lock().phase(id) == Some(super::Phase::Failed);
+    let (rx, cancel) = register(inner, id, resume_available)?;
     // Publish only after the decision channel exists. A very fast UI is valid.
     push(
         inner,
@@ -256,14 +262,19 @@ async fn incoming_stream(
     Ok(())
 }
 
-fn register(inner: &Inner, id: Uuid) -> Result<(oneshot::Receiver<Decision>, CancellationToken)> {
+fn register(
+    inner: &Inner,
+    id: Uuid,
+    resume_available: bool,
+) -> Result<(oneshot::Receiver<Decision>, CancellationToken)> {
     let (tx, rx) = oneshot::channel();
     let cancel = inner.closed.child_token();
     let mut active = inner.active.lock();
     ensure!(
         !id.is_nil()
             && !active.contains_key(&id)
-            && !inner.model.lock().contains(id)
+            && (!inner.model.lock().contains(id)
+                || inner.model.lock().phase(id) == Some(super::Phase::Failed))
             && active.len() < MAX_ACTIVE,
         "请求过多或传输编号重复"
     );
@@ -274,6 +285,15 @@ fn register(inner: &Inner, id: Uuid) -> Result<(oneshot::Receiver<Decision>, Can
             cancel: cancel.clone(),
         },
     );
+    if resume_available {
+        // A previously paired sender that reconnects with the same manifest
+        // is resumed without a second human click. The first connection still
+        // requires the normal approval path.
+        let _ = active
+            .get_mut(&id)
+            .and_then(|c| c.decision.take())
+            .map(|tx| tx.send(Decision::Desktop));
+    }
     Ok((rx, cancel))
 }
 
@@ -325,13 +345,19 @@ impl Inbound<'_> {
         let browser = matches!(decision, Decision::Temporary(_));
         let root = self.inner.download_dir.lock().clone();
         let mut space = super::Reservation::new(root.clone(), self.total).await?;
-        let directory = tempfile::Builder::new()
-            .prefix(".landrop-in-")
-            .tempdir_in(&root)
+        let stage_path = root.join(format!(".landrop-partial-{id}"));
+        fs::create_dir_all(&stage_path)
+            .await
             .context("无法创建接收缓存")?;
         let checkpoint_path = super::resume::ResumeCheckpoint::checkpoint_path(&root, id);
-        let mut checkpoint = super::resume::ResumeCheckpoint::new(id, &self.files)?;
-        checkpoint.save_atomic(&checkpoint_path)?;
+        let mut checkpoint = match super::resume::ResumeCheckpoint::load(&checkpoint_path) {
+            Ok(existing) if existing.matches(id, &self.files) => existing,
+            _ => {
+                let fresh = super::resume::ResumeCheckpoint::new(id, &self.files)?;
+                fresh.save_atomic(&checkpoint_path)?;
+                fresh
+            }
+        };
         push(
             self.inner,
             Event::Accepted {
@@ -347,21 +373,31 @@ impl Inbound<'_> {
             }
             result=async{
                 write(stream,&Message::Accept{transfer_id:id}).await?;
-                self.receive_files(stream,directory.path(),&mut space,&mut checkpoint,&checkpoint_path).await
+                self.receive_files(stream,&stage_path,&mut space,&mut checkpoint,&checkpoint_path).await
             }=>result,
         };
         if !matches!(result, Ok(Outcome::Done)) {
-            files::discard(directory).await?;
             if matches!(result, Ok(Outcome::Cancelled(_)) | Ok(Outcome::Rejected(_))) {
                 let _ = fs::remove_file(&checkpoint_path).await;
+                let _ = fs::remove_dir_all(&stage_path).await;
             }
             return result;
         }
         match decision {
             Decision::Desktop => {
-                tokio::task::spawn_blocking(move || files::publish(directory, &root)).await??;
+                let stage = stage_path.clone();
+                tokio::task::spawn_blocking(move || files::publish(&stage, &root)).await??;
             }
             Decision::Temporary(tx) => {
+                let directory = tempfile::Builder::new()
+                    .prefix(".landrop-in-")
+                    .tempdir_in(&root)
+                    .context("无法创建临时接收目录")?;
+                for item in std::fs::read_dir(&stage_path)? {
+                    let item = item?;
+                    std::fs::rename(item.path(), directory.path().join(item.file_name()))?;
+                }
+                let _ = std::fs::remove_dir(&stage_path);
                 tx.send(Received {
                     directory,
                     files: self.files,
@@ -386,6 +422,7 @@ impl Inbound<'_> {
         checkpoint_path: &std::path::Path,
     ) -> Result<Outcome> {
         let id = self.id;
+        let mut offsets: Vec<u64> = checkpoint.files.iter().map(|f| f.offset).collect();
         for f in &self.files {
             let path = root.join(&f.relative_path);
             if f.is_dir {
@@ -394,16 +431,69 @@ impl Inbound<'_> {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent).await.context("创建父目录失败")?;
                 }
-                if f.size == 0 {
-                    fs::File::create_new(path).await.context("创建空文件失败")?;
+                let offset = offsets
+                    .get(
+                        self.files
+                            .iter()
+                            .position(|x| x.relative_path == f.relative_path)
+                            .unwrap(),
+                    )
+                    .copied()
+                    .unwrap_or_default();
+                if offset == 0 {
+                    let file = fs::File::create(&path).await.context("创建接收文件失败")?;
+                    file.set_len(0).await?;
+                } else {
+                    let meta = fs::metadata(&path).await.context("恢复文件不存在")?;
+                    ensure!(meta.len() == offset, "恢复文件长度与检查点不一致");
                 }
             }
         }
+        // A reconnecting sender explicitly asks for the durable offsets. The
+        // first-ever transfer may begin directly with FileChunk for wire
+        // compatibility with 0.3.0 peers.
+        let first = next(stream, CHUNK_SIZE + 1024).await?;
+        let mut first = match first {
+            Message::ResumeRequest {
+                transfer_id,
+                manifest_hash,
+            } if transfer_id == id && manifest_hash == checkpoint.manifest_hash => {
+                write(
+                    stream,
+                    &Message::ResumePlan {
+                        transfer_id: id,
+                        offsets: offsets.clone(),
+                    },
+                )
+                .await?;
+                None
+            }
+            Message::ResumeRequest { transfer_id, .. } if transfer_id == id => {
+                write(
+                    stream,
+                    &Message::ResumeReject {
+                        transfer_id: id,
+                        reason: "恢复清单已变化".into(),
+                    },
+                )
+                .await?;
+                bail!("恢复清单不匹配")
+            }
+            message => Some(message),
+        };
         let mut handles = HashMap::<usize, fs::File>::new();
-        let mut offsets = vec![0u64; self.files.len()];
-        let mut completed = 0;
+        let mut completed: u64 = offsets.iter().sum();
         loop {
-            match next(stream, CHUNK_SIZE + 1024).await? {
+            let message = match first {
+                Some(message) => {
+                    // Only the first iteration uses the already-read frame.
+                    // Subsequent iterations read from the socket below.
+                    first = None;
+                    message
+                }
+                None => next(stream, CHUNK_SIZE + 1024).await?,
+            };
+            match message {
                 Message::FileChunk {
                     transfer_id,
                     file_index,
@@ -425,9 +515,19 @@ impl Inbound<'_> {
                     ensure!(offset == end && end <= f.size, "文件分块偏移不正确");
                     if offsets[index] == 0 {
                         ensure!(handles.len() < 64, "交错文件过多");
-                        let file = fs::File::create_new(root.join(&f.relative_path))
+                        let file = fs::File::create(root.join(&f.relative_path))
                             .await
                             .context("不能创建接收文件")?;
+                        handles.insert(index, file);
+                    } else if !handles.contains_key(&index) {
+                        let mut file = fs::OpenOptions::new()
+                            .write(true)
+                            .open(root.join(&f.relative_path))
+                            .await
+                            .context("恢复文件无法打开")?;
+                        file.seek(std::io::SeekFrom::Start(offsets[index]))
+                            .await
+                            .context("恢复文件无法定位")?;
                         handles.insert(index, file);
                     }
                     let handle = handles.get_mut(&index).context("文件已关闭")?;
@@ -497,6 +597,51 @@ pub(super) async fn send(
     id: Uuid,
     cancel: &CancellationToken,
     local: Option<Arc<Inner>>,
+) -> Result<Outcome> {
+    let retryable = matches!(&source, Source::Disk(_, _)) && local.is_none();
+    let (paths, keep_folder) = match source {
+        Source::Disk(paths, keep_folder) => (Some(paths), keep_folder),
+        other => {
+            return send_once(inner, device, other, id, cancel, local, false).await;
+        }
+    };
+    let mut last = None;
+    for attempt in 0..=5u32 {
+        if cancel.is_cancelled() {
+            return Ok(Outcome::Cancelled("已取消发送".into()));
+        }
+        let result = send_once(
+            inner,
+            device.clone(),
+            Source::Disk(paths.clone().unwrap(), keep_folder),
+            id,
+            cancel,
+            local.clone(),
+            attempt > 0,
+        )
+        .await;
+        match result {
+            Ok(outcome @ (Outcome::Done | Outcome::Cancelled(_) | Outcome::Rejected(_))) => {
+                return Ok(outcome)
+            }
+            Err(error) if retryable && attempt < 5 => {
+                last = Some(error);
+                tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+            }
+            Err(error) => return Err(last.unwrap_or(error)),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow!("恢复连接失败")))
+}
+
+async fn send_once(
+    inner: &Inner,
+    device: DiscoveredDevice,
+    source: Source,
+    id: Uuid,
+    cancel: &CancellationToken,
+    local: Option<Arc<Inner>>,
+    resume: bool,
 ) -> Result<Outcome> {
     let direct = local.is_some();
     let prepare = async {
@@ -632,12 +777,39 @@ pub(super) async fn send(
         },
     );
     let (mut reader, mut writer) = tokio::io::split(stream);
+    let offsets = if resume {
+        let hash = super::resume::manifest_hash(&manifest.entries);
+        write(
+            &mut writer,
+            &Message::ResumeRequest {
+                transfer_id: id,
+                manifest_hash: hash,
+            },
+        )
+        .await?;
+        match control(&mut reader).await? {
+            Message::ResumePlan {
+                transfer_id,
+                offsets,
+            } if transfer_id == id => {
+                ensure!(
+                    offsets.len() == manifest.entries.len(),
+                    "恢复计划文件数量不匹配"
+                );
+                offsets
+            }
+            Message::ResumeReject { reason, .. } => bail!("无法恢复传输：{reason}"),
+            _ => bail!("接收端未返回恢复计划"),
+        }
+    } else {
+        vec![0; manifest.entries.len()]
+    };
     let remote = control(&mut reader);
     tokio::pin!(remote);
     let sent = tokio::select! {
         biased;
         msg=&mut remote=>return remote_outcome(msg?,id),
-        result=write_files(inner,&mut writer,id,manifest,cancel,input)=>result?,
+        result=write_files(inner,&mut writer,id,manifest,cancel,input,offsets)=>result?,
         // If the peer stops reading part-way through a frame, a Cancel frame
         // cannot be interleaved. Bound the wait and let EOF discard staging.
         _=async{cancel.cancelled().await;tokio::time::sleep(Duration::from_millis(800)).await;}=>{
@@ -665,8 +837,13 @@ async fn write_files(
     manifest: Manifest,
     cancel: &CancellationToken,
     mut input: Option<StreamInput>,
+    offsets: Vec<u64>,
 ) -> Result<Outcome> {
-    let mut completed = 0;
+    let mut completed: u64 = offsets.iter().sum();
+    ensure!(
+        offsets.len() == manifest.entries.len(),
+        "恢复计划文件数量不匹配"
+    );
     for (index, entry) in manifest.entries.iter().enumerate() {
         if cancel.is_cancelled() {
             notify_cancel(writer, id, "发送端已取消").await;
@@ -684,7 +861,18 @@ async fn write_files(
         } else {
             None
         };
-        let mut offset = 0u64;
+        let mut offset = offsets[index];
+        ensure!(offset <= entry.size, "恢复偏移超出文件大小");
+        if input.is_some() {
+            ensure!(offset == 0, "文档流无法从恢复偏移重放");
+        }
+        if offset > 0 && input.is_none() {
+            file.as_mut()
+                .context("缺少恢复源文件")?
+                .seek(std::io::SeekFrom::Start(offset))
+                .await
+                .context("源文件无法定位到恢复偏移")?;
+        }
         while offset < entry.size {
             if cancel.is_cancelled() {
                 notify_cancel(writer, id, "发送端已取消").await;

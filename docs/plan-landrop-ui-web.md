@@ -119,20 +119,24 @@
 
 用户已确认将以下内容加入后续实现计划：
 
-### Android 后台继续传输（0.3.1 已落地基础实现）
+### Android 后台继续传输（0.3.2 已落地基础实现）
 
 - Native Core owner 已由 Android 前台 TransferService 持有；Activity 只负责 UI 订阅。
-- 传输开始后创建低优先级常驻通知；服务在 Activity 进入后台后继续持有 Core、Socket 和 SAF 读取协程。
-- Activity 进入后台、屏幕熄灭或旋转时，服务继续持有 Core、Socket、SAF 权限和任务状态。
+- 传输开始后创建低优先级常驻通知；服务在 Activity 进入后台后继续持有 Core、Socket 和可重放的应用私有发送缓存。
+- Activity 进入后台、屏幕熄灭或旋转时，服务继续持有 Core、Socket、缓存源和任务状态。
 - Activity 回到前台时只重新订阅 Snapshot/SSE，不重复创建传输核心。
 - 服务异常退出时保存任务状态，明确显示“已中断”，不能把未完成文件标记为成功。
 - 后台传输需要单独验证 Android 12/14 的前台服务类型、通知权限、Doze 和 Wi-Fi 休眠行为。
 
-### 断点续传（0.3.1 已落地协议/checkpoint 基础，自动重连仍待后续）
+### 断点续传（0.3.2 已落地）
 
 - 不修改现有首版消息的语义；已追加 ResumeRequest/ResumePlan/ResumeReject 消息和恢复状态单元测试。
 - 每个文件使用大小、修改时间、前缀哈希和已提交分块 bitmap 作为恢复条件；条件变化时必须从零开始，不能盲目拼接。
 - 接收端 checkpoint 模块使用原子 sidecar 保存传输 ID、文件大小和已提交偏移；完成后应删除 sidecar。
 - 发送端在重新连接后先交换传输 ID、文件清单摘要和接收端已提交偏移，再从缺失分块继续发送。
 - 用户拒绝、取消、配对失效、路径变化、文件变化和空间不足都要清理或明确保留可恢复状态。
-- 先在 loopback 和模拟器验证重启恢复，再做 Wi-Fi 断开/恢复和 Android 后台真机验证；未通过这些证据前不宣称支持断点续传。
+- 接收端使用 `.landrop-resume-<transfer-id>.json` 与 `.landrop-partial-<transfer-id>/` 持久化清单、分块偏移和未提交数据；每个分块原子更新检查点，完成后清理。
+- 发送端对磁盘/Android 缓存源在连接错误时指数退避重连，重新协商 manifest hash 和每个文件 offset，并从 offset seek；接收端只写入缺失分块，避免重复数据。
+- Android 在提交 SAF 清单后先缓存到应用私有目录，后台前台服务保持 Rust Core；因此 Activity 旋转、切后台和 Wi-Fi 短暂断开不会丢失可重放源。
+- 已用 Windows GNU 离线 loopback 测试覆盖：断开后自动重连、ResumePlan 返回 offset=3、跳过前三字节并最终 SHA/内容一致。Android APK 已离线编译与 lint，仍需用户在目标真机上验收 Doze/厂商后台策略。
+

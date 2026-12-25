@@ -59,6 +59,17 @@ impl Phone {
         Ok(id)
     }
 
+    fn offer_cached(&self, device: &str, pin: &str, root: &str) -> Result<Uuid> {
+        let peer = self
+            .core
+            .resolve_device(device.parse().context("设备编号无效")?, pin)?;
+        let root = PathBuf::from(root);
+        ensure!(root.is_dir(), "缓存源目录不存在");
+        // The cache root is an implementation detail. send_paths strips it
+        // and preserves the relative folder/file names copied from SAF.
+        Ok(self.core.send_paths(peer, vec![root]))
+    }
+
     fn writer(&self, id: Uuid, commit: bool) -> Option<Sender<Vec<u8>>> {
         let mut current = self.source.lock();
         let source = current.as_ref()?;
@@ -288,6 +299,29 @@ pub extern "system" fn Java_com_landrop_android_Native_nativeOffer(
         let pin = string(&mut env, pin).context("配对码无效")?;
         let manifest = string(&mut env, manifest).context("文件清单不可用")?;
         p.offer(&device, &pin, &manifest)
+    })();
+    let reply = match result {
+        Ok(id) => json!({"transfer_id":id}),
+        Err(e) => json!({"error":e.to_string()}),
+    };
+    output(&env, reply.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_landrop_android_Native_nativeOfferCached(
+    mut env: JNIEnv,
+    _object: JObject,
+    handle: jlong,
+    device: JString,
+    pin: JString,
+    root: JString,
+) -> jstring {
+    let result = (|| -> Result<Uuid> {
+        let p = get(handle).context("传输核心已关闭")?;
+        let device = string(&mut env, device).context("设备信息无效")?;
+        let pin = string(&mut env, pin).context("配对码无效")?;
+        let root = string(&mut env, root).context("缓存目录无效")?;
+        p.offer_cached(&device, &pin, &root)
     })();
     let reply = match result {
         Ok(id) => json!({"transfer_id":id}),

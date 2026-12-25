@@ -6,7 +6,6 @@ use std::{
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
-use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const MAX_ENTRIES: usize = 32768;
@@ -89,6 +88,7 @@ pub fn validate_manifest(files: &[FileEntry]) -> Result<u64> {
     Ok(total)
 }
 
+#[derive(Clone)]
 pub(crate) struct Manifest {
     pub entries: Vec<FileEntry>,
     pub sources: Vec<PathBuf>,
@@ -173,26 +173,21 @@ impl Manifest {
     }
 }
 
-/// Removing a cancelled or forwarded 10,000-item batch can take seconds on
-/// Windows. Do it outside the IO workers and finish before reporting done.
-pub(crate) async fn discard(directory: TempDir) -> Result<()> {
-    tokio::task::spawn_blocking(move || directory.close())
-        .await?
-        .context("清理传输临时目录失败")
-}
-
 /// Commit only complete transfers. Never traverse or merge an existing
 /// user directory. A top-level name conflict gets a new container instead.
-pub(crate) fn publish(directory: TempDir, root: &Path) -> Result<()> {
+/// Commit an already durable staging directory. Resume staging is deliberately
+/// outside TempDir so a disconnected transfer can be reopened by a later TCP
+/// connection; this function applies the same no-overwrite rules as publish.
+pub(crate) fn publish(directory: &Path, root: &Path) -> Result<()> {
     static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _lock = COMMIT.lock().unwrap_or_else(|p| p.into_inner());
-    let items: Vec<_> = fs::read_dir(directory.path())?.collect::<Result<_, _>>()?;
+    let items: Vec<_> = fs::read_dir(directory)?.collect::<Result<_, _>>()?;
     if items
         .iter()
         .any(|e| fs::symlink_metadata(root.join(e.file_name())).is_ok())
     {
         let new_path = root.join(format!("LanDrop-{}", uuid::Uuid::new_v4().simple()));
-        fs::rename(directory.path(), new_path).context("无法保存重名文件")?;
+        fs::rename(directory, new_path).context("无法保存重名文件")?;
         return Ok(());
     }
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -207,6 +202,7 @@ pub(crate) fn publish(directory: TempDir, root: &Path) -> Result<()> {
         }
         moved.push((src, dest));
     }
+    let _ = fs::remove_dir(directory);
     Ok(())
 }
 
@@ -241,7 +237,7 @@ mod tests {
         let stage = tempfile::tempdir_in(root.path()).unwrap();
         fs::write(stage.path().join("同名.txt"), b"new").unwrap();
         fs::write(root.path().join("同名.txt"), b"mine").unwrap();
-        publish(stage, root.path()).unwrap();
+        publish(stage.path(), root.path()).unwrap();
         assert_eq!(fs::read(root.path().join("同名.txt")).unwrap(), b"mine");
         let folder = fs::read_dir(root.path())
             .unwrap()

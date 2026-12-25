@@ -11,6 +11,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResumeCheckpoint {
     pub transfer_id: Uuid,
+    pub manifest_hash: [u8; 32],
     pub files: Vec<ResumeFile>,
     pub updated_unix: u64,
 }
@@ -29,6 +30,7 @@ impl ResumeCheckpoint {
         );
         Ok(Self {
             transfer_id,
+            manifest_hash: manifest_hash(entries),
             files: entries
                 .iter()
                 .map(|f| ResumeFile {
@@ -39,6 +41,16 @@ impl ResumeCheckpoint {
                 .collect(),
             updated_unix: now(),
         })
+    }
+    pub fn matches(&self, transfer_id: Uuid, entries: &[FileEntry]) -> bool {
+        self.transfer_id == transfer_id
+            && self.manifest_hash == manifest_hash(entries)
+            && self.files.len() == entries.len()
+            && self
+                .files
+                .iter()
+                .zip(entries)
+                .all(|(old, new)| old.relative_path == new.relative_path && old.size == new.size)
     }
     pub fn set_offset(&mut self, index: usize, offset: u64) -> Result<()> {
         let file = self.files.get_mut(index).context("恢复文件编号无效")?;
@@ -72,6 +84,27 @@ impl ResumeCheckpoint {
     pub fn checkpoint_path(root: &Path, id: Uuid) -> PathBuf {
         root.join(format!(".landrop-resume-{id}.json"))
     }
+}
+
+/// Stable, dependency-free manifest identity used only to bind a resume file
+/// to the exact path/size list. It is not a cryptographic authentication tag;
+/// pairing and the transport still provide the trust boundary.
+pub fn manifest_hash(entries: &[FileEntry]) -> [u8; 32] {
+    use std::hash::{Hash, Hasher};
+    let mut out = [0u8; 32];
+    for lane in 0..4u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        lane.hash(&mut h);
+        for e in entries {
+            e.relative_path.hash(&mut h);
+            e.size.hash(&mut h);
+            e.modified_unix.hash(&mut h);
+            e.is_dir.hash(&mut h);
+        }
+        out[(lane as usize) * 8..(lane as usize + 1) * 8]
+            .copy_from_slice(&h.finish().to_be_bytes());
+    }
+    out
 }
 fn now() -> u64 {
     SystemTime::now()

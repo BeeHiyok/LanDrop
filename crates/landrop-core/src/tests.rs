@@ -462,6 +462,10 @@ fn unfinished_and_malformed_transfers_clean_every_staged_item() {
                 !e.file_name()
                     .to_string_lossy()
                     .starts_with(".landrop-resume-")
+                    && !e
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".landrop-partial-")
             })
             .count();
         if ["disconnect", "bad-offset", "incomplete"].contains(&test) {
@@ -470,10 +474,13 @@ fn unfinished_and_malformed_transfers_clean_every_staged_item() {
             assert!(b.download_dir().read_dir().unwrap().count() >= 1, "{test}");
             assert!(
                 b.download_dir().read_dir().unwrap().all(|e| {
-                    e.unwrap()
-                        .file_name()
+                    let e = e.unwrap();
+                    e.file_name()
                         .to_string_lossy()
                         .starts_with(".landrop-resume-")
+                        || e.file_name()
+                            .to_string_lossy()
+                            .starts_with(".landrop-partial-")
                         || !test.eq("disconnect")
                 }),
                 "{test} left a final file"
@@ -487,6 +494,114 @@ fn unfinished_and_malformed_transfers_clean_every_staged_item() {
             assert_eq!(final_files, 0, "{test}");
         }
     }
+}
+
+#[test]
+fn disconnected_transfer_reconnects_and_skips_durable_chunks() {
+    use landrop_protocol::{decode, encode, Message};
+    use std::io::{Read, Write};
+    fn recv(stream: &mut std::net::TcpStream) -> Message {
+        let mut len = [0; 4];
+        stream.read_exact(&mut len).unwrap();
+        let mut body = vec![0; u32::from_be_bytes(len) as usize];
+        stream.read_exact(&mut body).unwrap();
+        decode(&body).unwrap()
+    }
+    fn send(stream: &mut std::net::TcpStream, msg: Message) {
+        stream.write_all(&encode(&msg).unwrap()).unwrap();
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, remote) = pair(tmp.path());
+    let pin = remote.pairing_code.clone();
+    let id = Uuid::new_v4();
+    let files = vec![FileEntry {
+        relative_path: "resume.bin".into(),
+        size: 10,
+        modified_unix: 0,
+        is_dir: false,
+    }];
+    let connect = |code: String| {
+        let mut socket = std::net::TcpStream::connect(remote.address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        send(
+            &mut socket,
+            Message::Hello {
+                device_id: a.device_id(),
+                name: "resume-sender".into(),
+                port: 0,
+            },
+        );
+        assert!(matches!(recv(&mut socket), Message::Hello { .. }));
+        send(&mut socket, Message::PairRequest { code });
+        assert!(matches!(recv(&mut socket), Message::PairAccepted));
+        send(
+            &mut socket,
+            Message::Offer {
+                transfer_id: id,
+                files: files.clone(),
+            },
+        );
+        socket
+    };
+
+    let mut first = connect(pin);
+    wait_for(&b, id, Phase::Pending);
+    assert!(b.accept_transfer(id, true));
+    assert!(matches!(recv(&mut first), Message::Accept { .. }));
+    send(
+        &mut first,
+        Message::FileChunk {
+            transfer_id: id,
+            file_index: 0,
+            offset: 3,
+            data: b"abc".to_vec(),
+            last: false,
+        },
+    );
+    let started = std::time::Instant::now();
+    while b.snapshot().transfers[0].completed != 3 {
+        assert!(started.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(2));
+    }
+    drop(first);
+    wait_for(&b, id, Phase::Failed);
+
+    let mut second = connect(String::new());
+    assert!(matches!(recv(&mut second), Message::Accept { .. }));
+    send(
+        &mut second,
+        Message::ResumeRequest {
+            transfer_id: id,
+            manifest_hash: resume::manifest_hash(&files),
+        },
+    );
+    assert!(matches!(
+        recv(&mut second),
+        Message::ResumePlan { transfer_id, offsets }
+            if transfer_id == id && offsets == vec![3]
+    ));
+    send(
+        &mut second,
+        Message::FileChunk {
+            transfer_id: id,
+            file_index: 0,
+            offset: 10,
+            data: b"defghij".to_vec(),
+            last: true,
+        },
+    );
+    send(&mut second, Message::TransferDone { transfer_id: id });
+    assert!(
+        matches!(recv(&mut second), Message::TransferDone { transfer_id } if transfer_id == id)
+    );
+    wait_for(&b, id, Phase::Completed);
+    assert_eq!(
+        fs::read(b.download_dir().join("resume.bin")).unwrap(),
+        b"abcdefghij"
+    );
 }
 
 #[test]

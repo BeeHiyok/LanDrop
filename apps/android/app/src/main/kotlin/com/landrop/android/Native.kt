@@ -11,6 +11,7 @@ internal object Native {
     external fun nativeNetwork(handle: Long, request: String): String?
     external fun nativeRespond(handle: Long, id: String, accept: Boolean): Boolean
     external fun nativeOffer(handle: Long, device: String, pin: String, manifest: String): String?
+    external fun nativeOfferCached(handle: Long, device: String, pin: String, root: String): String?
     external fun nativeWrite(handle: Long, id: String, data: ByteArray): Boolean
     external fun nativeCancel(handle: Long, id: String): Boolean
 }

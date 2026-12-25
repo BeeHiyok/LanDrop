@@ -17,7 +17,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
-/** Keeps the Rust core and SAF producer alive after the Activity is backgrounded. */
+/** Keeps the Rust core, incoming listener and repeatable transfers alive after the Activity is backgrounded. */
 internal class TransferService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var handle = 0L
