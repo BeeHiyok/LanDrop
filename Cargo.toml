@@ -5,4 +5,4 @@ members = ["crates/landrop-protocol","crates/landrop-core","crates/landrop-ffi",
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "0.3.5"
+version = "0.3.6"

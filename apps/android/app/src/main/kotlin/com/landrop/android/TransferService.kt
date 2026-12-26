@@ -7,6 +7,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.os.PowerManager
+import android.net.wifi.WifiManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
@@ -21,11 +23,27 @@ import java.util.concurrent.ConcurrentHashMap
 internal class TransferService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var handle = 0L
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
         handle = RuntimeOwner.acquire(application)
         createChannel()
+        // Huawei devices may suspend the Wi-Fi radio/CPU as soon as the
+        // Activity is backgrounded.  The foreground service is intentionally
+        // the owner of short-lived locks so an active transfer can finish;
+        // both are released when the service is stopped.
+        val wifi = getSystemService(WifiManager::class.java)
+        wifiLock = runCatching {
+            wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "LanDrop-transfer")
+                .apply { setReferenceCounted(false); acquire() }
+        }.getOrNull()
+        val power = getSystemService(PowerManager::class.java)
+        wakeLock = runCatching {
+            power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanDrop:transfer")
+                .apply { setReferenceCounted(false); acquire() }
+        }.getOrNull()
         startForeground(NOTIFICATION_ID, notification("LanDrop 正在后台等待/传输"))
     }
 
@@ -49,6 +67,10 @@ internal class TransferService : Service() {
 
     override fun onDestroy() {
         scope.coroutineContext.cancel()
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+        wakeLock = null
+        wifiLock = null
         RuntimeOwner.release(handle)
         super.onDestroy()
     }
