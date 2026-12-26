@@ -329,13 +329,24 @@ impl Core {
     pub fn snapshot(&self) -> Snapshot {
         let peers = self.inner.peers.lock();
         let model = self.inner.model.lock();
+        // A successful incoming authorization is also a mutual trust decision.
+        // Treat both persisted lists as paired so a reconnect never asks for a
+        // PIN again after the other side accepted the first transfer.
+        let mut paired = peers.paired.clone();
+        let trusted_only: Vec<_> = peers
+            .trusted
+            .iter()
+            .copied()
+            .filter(|id| !paired.contains(id))
+            .collect();
+        paired.extend(trusted_only);
         Snapshot {
             device_id: self.device_id(),
             name: self.name().into(),
             pairing_code: peers.pin.clone(),
             port: model.port,
             warning: model.warning.clone(),
-            devices: model.devices(&peers.paired),
+            devices: model.devices(&paired),
             transfers: model.transfers(),
         }
     }
@@ -347,7 +358,8 @@ impl Core {
             .lock()
             .resolve(id)
             .context("设备已离线，请重新选择")?;
-        let paired = self.inner.peers.lock().paired.contains(&id);
+        let peers = self.inner.peers.lock();
+        let paired = peers.paired.contains(&id) || peers.trusted.contains(&id);
         anyhow::ensure!(
             (paired && code.is_empty())
                 || (code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())),

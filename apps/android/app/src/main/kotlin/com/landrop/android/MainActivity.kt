@@ -89,6 +89,7 @@ private fun Brand() {
 
 @Composable
 private fun LanDrop(m: DropModel) {
+    val receiveFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), m::chooseReceiveLocation)
     val state = m.snapshot
     val jobs = state?.jobs.orEmpty()
     val active = jobs.count { !it.finished }
@@ -155,6 +156,12 @@ private fun LanDrop(m: DropModel) {
                         Modifier.weight(1f), color = Rose, fontSize = 13.sp,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     TextButton(onClick = m::requestSharedStorage) { Text("授权共享目录") }
+                }
+                if (m.sharedStorage && m.page == Page.Inbox) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("接收位置：${m.folderName.ifEmpty { "当前共享目录" }}", Modifier.weight(1f), color = Muted, fontSize = 13.sp)
+                        TextButton(onClick = { receiveFolder.launch(null) }) { Text("更改位置") }
+                    }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (m.page) {

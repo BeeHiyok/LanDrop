@@ -14,6 +14,7 @@ internal object Native {
     external fun nativeOfferCached(handle: Long, device: String, pin: String, root: String): String?
     external fun nativeWrite(handle: Long, id: String, data: ByteArray): Boolean
     external fun nativeCancel(handle: Long, id: String): Boolean
+    external fun nativeSetDownloadDir(handle: Long, path: String): Boolean
 }
 
 internal data class Device(val id: String, val name: String, val address: String, val paired: Boolean)

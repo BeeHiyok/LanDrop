@@ -2,6 +2,8 @@ package com.landrop.android
 
 import android.app.Application
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.os.Environment
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.wifi.WifiManager
@@ -64,7 +66,7 @@ internal data class SavedFile(val file: File, val directory: Boolean, val size: 
 // across Activity recreation. Nothing is retained in a destroyed Activity.
 internal class DropModel(application: Application) : AndroidViewModel(application) {
     private val resolver = application.contentResolver
-    private val root = receiveRoot(application)
+    private var root = receiveRoot(application)
     private val handle = RuntimeOwner.acquire(application)
     private val connectivity=application.getSystemService(ConnectivityManager::class.java)
     private val wifi=application.applicationContext.getSystemService(WifiManager::class.java)
@@ -223,6 +225,24 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
             sharedStorageSettings(getApplication<Application>())
         } catch (_: ActivityNotFoundException) {
             error = "系统没有提供全盘文件访问设置，请在系统设置中手动允许 LanDrop 访问所有文件。"
+        }
+    }
+    fun chooseReceiveLocation(uri: Uri?) {
+        if (uri == null) return
+        if (!hasSharedStorageAccess()) { error = "请先授权全盘文件访问"; return }
+        try {
+            val documentId = DocumentsContract.getTreeDocumentId(uri)
+            require(documentId.startsWith("primary:")) { "请选择本机主存储目录" }
+            val relative = documentId.removePrefix("primary:")
+            val selected = Environment.getExternalStorageDirectory().resolve(relative)
+            require(selected.isDirectory) { "选择的目录不存在" }
+            require(Native.nativeSetDownloadDir(handle, selected.absolutePath)) { "无法设置接收目录" }
+            root = selected
+            folder = selected
+            listFiles(selected)
+            error = ""
+        } catch (e: Exception) {
+            error = e.message ?: "无法设置接收目录"
         }
     }
     fun pair(device:Device?) {

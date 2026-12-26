@@ -49,7 +49,7 @@ try {
     Copy-Item -LiteralPath $so -Destination $dest.FullName -Force
     $symbols = & $readelf --dyn-syms --wide $so
     if ($LASTEXITCODE) { throw "Failed to inspect liblandrop_ffi.so" }
-    foreach ($method in "Start","Destroy","Snapshot","Respond","Offer","OfferCached","Write","Cancel","Network") {
+    foreach ($method in "Start","Destroy","Snapshot","Respond","Offer","OfferCached","Write","Cancel","SetDownloadDir","Network") {
         $symbol = "Java_com_landrop_android_Native_native$method"
         if (!($symbols -match "$symbol$")) { throw "Missing JNI entry point: $symbol" }
         Write-Host "JNI OK: $symbol"

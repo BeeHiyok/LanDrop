@@ -373,5 +373,17 @@ pub extern "system" fn Java_com_landrop_android_Native_nativeCancel(
     p.cancel(id) as jboolean
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_landrop_android_Native_nativeSetDownloadDir(
+    mut env: JNIEnv,
+    _object: JObject,
+    handle: jlong,
+    path: JString,
+) -> jboolean {
+    let Some(phone) = get(handle) else { return 0 };
+    let Some(path) = string(&mut env, path) else { return 0 };
+    phone.core.set_download_dir(PathBuf::from(path)).is_ok() as jboolean
+}
+
 #[cfg(test)]
 mod tests;
