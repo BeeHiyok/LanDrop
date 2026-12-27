@@ -381,7 +381,9 @@ pub extern "system" fn Java_com_landrop_android_Native_nativeSetDownloadDir(
     path: JString,
 ) -> jboolean {
     let Some(phone) = get(handle) else { return 0 };
-    let Some(path) = string(&mut env, path) else { return 0 };
+    let Some(path) = string(&mut env, path) else {
+        return 0;
+    };
     phone.core.set_download_dir(PathBuf::from(path)).is_ok() as jboolean
 }
 

@@ -8,7 +8,8 @@ pub use direct::QR_TTL;
 #[cfg(test)]
 use discovery::Replies;
 pub use network::{
-    adapters, bind_error, Adapter, HistoryEntry, NetworkConfig, NetworkStatus, ServicePhase,
+    adapters, bind_error, Adapter, DiscoveryStatus, HistoryEntry, NetworkConfig, NetworkStatus,
+    ServicePhase,
 };
 mod files;
 pub use delivery::{Delivery, DownloadKind};

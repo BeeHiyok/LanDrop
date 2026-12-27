@@ -359,8 +359,10 @@ async fn handshake(
     if pairing {
         make_mutual(inner, peer.id, None);
     }
-    let peers = inner.peers.lock();
-    let paired = peers.paired.contains(&peer.id) || peers.trusted.contains(&peer.id);
+    let paired = {
+        let peers = inner.peers.lock();
+        peers.paired.contains(&peer.id) || peers.trusted.contains(&peer.id)
+    };
     if pairing || (limit.as_secs() >= 5 && paired) {
         remember_history(inner, &peer);
     }

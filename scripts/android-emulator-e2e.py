@@ -119,7 +119,7 @@ def run(work):
     assert "Success" in adb("install","-r",str(APK))
     shell("am force-stop "+PACKAGE)
     assert "Status: ok" in shell("am start -W -n "+PACKAGE+"/.MainActivity")
-    assert "versionName=0.2.0" in shell("dumpsys package "+PACKAGE+" | grep versionName")
+    assert "versionName=0.3.6" in shell("dumpsys package "+PACKAGE+" | grep versionName")
     locate("本机接收端口",contains=True)
     home=ui()
     pin=next(n["text"] for n in home if re.fullmatch(r"\d{6}",n["text"]))

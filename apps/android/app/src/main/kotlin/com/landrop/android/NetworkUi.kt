@@ -263,7 +263,7 @@ private fun SettingsForm(m:DropModel,state:Snapshot){
     }
     if(!editable)Caption("等待或传输结束后可应用新设置。")
     Button(onClick={apply("apply")},enabled=editable,modifier=Modifier.fillMaxWidth()){Text("保存并应用")}
-    Caption("LanDrop 0.3.0 · 仅在可信局域网使用")
+    Caption("LanDrop 0.3.6 · 仅在可信局域网使用")
 }
 @Composable
 private fun NumberField(label:String,value:String,onChange:(String)->Unit){

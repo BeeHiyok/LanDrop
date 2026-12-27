@@ -221,10 +221,8 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
         if(handle!=0L) Native.nativeNetwork(handle,"{\"op\":\"refresh\"}")
     }
     fun requestSharedStorage() {
-        try {
-            sharedStorageSettings(getApplication<Application>())
-        } catch (_: ActivityNotFoundException) {
-            error = "系统没有提供全盘文件访问设置，请在系统设置中手动允许 LanDrop 访问所有文件。"
+        if (!sharedStorage && !openSharedStorageSettings(getApplication<Application>())) {
+            error = "无法打开授权页面，请在系统设置中手动允许 LanDrop 访问所有文件。"
         }
     }
     fun chooseReceiveLocation(uri: Uri?) {
@@ -365,28 +363,32 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
         submitting = true
         error = ""
         viewModelScope.launch {
+            var cached: File? = null
             try {
-                val cached = withContext(Dispatchers.IO) {
+                cached = withContext(Dispatchers.IO) {
                     resolver.cacheSelection(getApplication<Application>().cacheDir, batch)
                 }
                 val reply = withContext(Dispatchers.IO) {
-                    Native.nativeOfferCached(handle, deviceId, pin, cached.absolutePath)
+                    Native.nativeOfferCached(handle, deviceId, pin, cached!!.absolutePath)
                         ?.let { JSONObject(it) }
                 }
                 if (reply == null || !reply.has("transfer_id")) {
-                    cached.deleteRecursively()
+                    cached!!.deleteRecursively()
+                    cached = null
                     error = reply?.optString("error") ?: "未能提交发送请求"
                 } else {
                     sendingId = reply.getString("transfer_id")
-                    cachedSources[sendingId!!] = cached
+                    cachedSources[sendingId!!] = cached!!
                     // The Rust core owns a repeatable disk source now; no SAF
                     // producer is tied to the Activity lifecycle.
                     producing = Job()
                     show(Page.Transfers)
                 }
             } catch (e: CancellationException) {
+                cached?.deleteRecursively()
                 throw e
             } catch (e: Exception) {
+                cached?.deleteRecursively()
                 error = e.message ?: "无法准备发送缓存"
             } finally { submitting = false }
         }
@@ -511,6 +513,13 @@ internal class DropModel(application: Application) : AndroidViewModel(applicatio
     override fun onCleared() {
         foreground(false)
         runCatching { connectivity?.unregisterNetworkCallback(observer) }
+        sendingId?.let {
+            producing?.cancel()
+            TransferService.cancel(it)
+            Native.nativeCancel(handle, it)
+        }
+        cachedSources.values.forEach { it.deleteRecursively() }
+        cachedSources.clear()
         RuntimeOwner.release(handle)
         super.onCleared()
     }

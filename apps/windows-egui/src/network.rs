@@ -3,12 +3,12 @@
 //! candidate and leaves the old server, transfers and saved policy intact.
 use super::*;
 use anyhow::{ensure, Context as _, Result};
-use landrop_core::{DeviceView, NetworkConfig, NetworkStatus};
+use landrop_core::{DeviceView, DiscoveryStatus, NetworkConfig, NetworkStatus};
 use std::{fs, net::TcpListener};
 
 pub(super) struct Panel {
     scan: Instant,
-    epoch: u64,
+    discovery: DiscoveryStatus,
     tcp: String,
     http: String,
     udp: String,
@@ -25,7 +25,7 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             scan: Instant::now(),
-            epoch: 0,
+            discovery: DiscoveryStatus::default(),
             tcp: String::new(),
             http: String::new(),
             udp: String::new(),
@@ -132,10 +132,9 @@ impl App {
         self.notify("已重新发送发现请求");
     }
     pub(super) fn discovery_hint(&self) -> &'static str {
-        let n = self.core.network_status();
-        if !n.udp_error.is_empty() {
+        if self.net.discovery.udp_failed {
             "自动发现受限，请扫码或手动连接"
-        } else if n.selected.is_empty() {
+        } else if !self.net.discovery.has_adapter {
             "未检测到可用的局域网网卡"
         } else if self.net.scanning() {
             "正在发现局域网设备"
@@ -144,18 +143,15 @@ impl App {
         }
     }
     pub(super) fn network_tick(&mut self) {
-        let n = self.core.network_status();
-        if n.generation != self.net.epoch {
-            let first = self.net.epoch == 0;
-            self.net.epoch = n.generation;
-            if !first {
-                self.settings.endpoint = 0;
-                if let Some(web) = &mut self.web {
-                    web.refresh_network();
-                }
-                if self.dialog == Some(Dialog::Settings) && self.settings.capacity.is_none() {
-                    self.show_settings();
-                }
+        let previous = self.net.discovery.generation;
+        self.net.discovery = self.core.discovery_status();
+        if previous != 0 && self.net.discovery.generation != previous {
+            self.settings.endpoint = 0;
+            if let Some(web) = &mut self.web {
+                web.refresh_network();
+            }
+            if self.dialog == Some(Dialog::Settings) && self.settings.capacity.is_none() {
+                self.show_settings();
             }
         }
         if let Some(result) = self.net.connecting.as_ref().and_then(|q| q.try_recv().ok()) {

@@ -477,6 +477,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "LanDrop",
         eframe::NativeOptions {
+            // A Windows move event requests a repaint on the window thread.
+            // Let the desktop compositor pace presentation without blocking that thread.
+            #[cfg(windows)]
+            vsync: false,
             viewport: ViewportBuilder::default()
                 .with_inner_size([1040., 736.])
                 .with_min_inner_size([740., 536.])

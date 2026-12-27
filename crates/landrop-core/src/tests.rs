@@ -319,6 +319,30 @@ fn pairing_failure_then_trust_persists_across_restart() {
 }
 
 #[test]
+fn wrong_pairing_code_is_terminal_and_does_not_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sender, receiver, mut remote) = pair(tmp.path());
+    remote.pairing_code = if receiver.pairing_code() == "111111" {
+        "222222".into()
+    } else {
+        "111111".into()
+    };
+    let file = tmp.path().join("pairing.txt");
+    fs::write(&file, b"pairing failure").unwrap();
+
+    let started = std::time::Instant::now();
+    let id = sender.send_paths(remote, vec![file]);
+    let failed = wait_for(&sender, id, Phase::Failed);
+
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "pairing was retried"
+    );
+    assert!(failed.message.contains("配对失败"));
+    assert!(receiver.snapshot().transfers.is_empty());
+}
+
+#[test]
 fn unfinished_and_malformed_transfers_clean_every_staged_item() {
     use landrop_protocol::{decode, encode, Message};
     use std::io::{Read, Write};

@@ -1,6 +1,6 @@
 # Windows 构建
 
-在 PowerShell 中进入 `I:\LanDrop` 后执行：
+在 PowerShell 中进入项目根目录后执行：
 
 ```powershell
 cargo fmt --all -- --check

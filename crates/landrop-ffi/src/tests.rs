@@ -184,6 +184,64 @@ fn android_source_is_bound_to_approval_and_exact_document_lengths() {
 }
 
 #[test]
+fn android_cached_selection_preserves_tree_and_waits_for_approval() {
+    use std::net::{Ipv4Addr, UdpSocket};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("outgoing-cache");
+    fs::create_dir_all(root.join("相册/空目录")).unwrap();
+    fs::write(root.join("相册/照片.bin"), vec![7; CHUNK_SIZE + 19]).unwrap();
+    fs::write(root.join("相册/空文件.txt"), []).unwrap();
+
+    let host =
+        Core::new_with_download_dir("Windows", tmp.path().join("pc"), tmp.path().join("saved"))
+            .unwrap();
+    let phone = Phone::new(
+        Core::new_with_download_dir(
+            "Android",
+            tmp.path().join("phone"),
+            tmp.path().join("downloads"),
+        )
+        .unwrap(),
+    );
+    let udp = phone.core.start_isolated().unwrap();
+    host.start_on(Ipv4Addr::LOCALHOST, 0);
+    wait(|| host.snapshot().port.is_some());
+    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .send_to(
+            format!(
+                "LANDROP1|{}|Windows|{}|",
+                host.device_id(),
+                host.snapshot().port.unwrap()
+            )
+            .as_bytes(),
+            udp,
+        )
+        .unwrap();
+    wait(|| !phone.core.snapshot().devices.is_empty());
+
+    let id = phone
+        .offer_cached(
+            &host.device_id().to_string(),
+            &host.pairing_code(),
+            root.to_str().unwrap(),
+        )
+        .unwrap();
+    wait(|| host.transfer_phase(id) == Some(Phase::Pending));
+    assert_eq!(fs::read_dir(host.download_dir()).unwrap().count(), 0);
+    assert!(host.accept_transfer(id, true));
+    wait(|| phone.core.transfer_phase(id) == Some(Phase::Completed));
+
+    let album = host.download_dir().join("相册");
+    assert_eq!(
+        fs::read(album.join("照片.bin")).unwrap(),
+        vec![7; CHUNK_SIZE + 19]
+    );
+    assert!(album.join("空文件.txt").is_file());
+    assert!(album.join("空目录").is_dir());
+}
+
+#[test]
 fn stale_android_handles_cannot_access_recreated_cores() {
     let tmp = tempfile::tempdir().unwrap();
     let create =

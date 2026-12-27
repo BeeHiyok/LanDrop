@@ -6,7 +6,14 @@ use super::{
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use landrop_protocol::{decode, encode, FileEntry, Message, MAX_FRAME_SIZE};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    error::Error,
+    fmt::{self, Display, Formatter},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     fs,
     io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
@@ -19,6 +26,42 @@ use uuid::Uuid;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const SMALL: usize = 4096;
+const SOURCE_ABORT_REASON: &str = "发送源读取失败";
+
+/// Marks failures which describe the transfer itself. They must be surfaced
+/// to the user instead of reopening the same request on a new TCP connection.
+/// A lost connection remains an ordinary anyhow error and can use resume.
+#[derive(Debug)]
+struct TerminalSendError(String);
+
+impl Display for TerminalSendError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for TerminalSendError {}
+
+#[derive(Debug)]
+struct TerminalReceiveError(String);
+
+impl Display for TerminalReceiveError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for TerminalReceiveError {}
+
+fn terminal(error: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(TerminalSendError(error.to_string()))
+}
+
+fn is_retryable(error: &anyhow::Error) -> bool {
+    !error
+        .chain()
+        .any(|cause| cause.downcast_ref::<TerminalSendError>().is_some())
+}
 
 #[derive(Clone)]
 pub(super) enum Outcome {
@@ -305,6 +348,20 @@ struct Inbound<'a> {
     cancel: CancellationToken,
 }
 
+fn checkpoint_files_are_present(
+    stage: &std::path::Path,
+    files: &[FileEntry],
+    checkpoint: &super::resume::ResumeCheckpoint,
+) -> bool {
+    checkpoint.files.iter().zip(files).all(|(saved, entry)| {
+        entry.is_dir
+            || saved.offset == 0
+            || std::fs::metadata(stage.join(&entry.relative_path))
+                .ok()
+                .is_some_and(|meta| meta.is_file() && meta.len() == saved.offset)
+    })
+}
+
 impl Inbound<'_> {
     async fn receive(
         self,
@@ -350,7 +407,12 @@ impl Inbound<'_> {
             .context("无法创建接收缓存")?;
         let checkpoint_path = super::resume::ResumeCheckpoint::checkpoint_path(&root, id);
         let mut checkpoint = match super::resume::ResumeCheckpoint::load(&checkpoint_path) {
-            Ok(existing) if existing.matches(id, &self.files) => existing,
+            Ok(existing)
+                if existing.matches(id, &self.files)
+                    && checkpoint_files_are_present(&stage_path, &self.files, &existing) =>
+            {
+                existing
+            }
             _ => {
                 let fresh = super::resume::ResumeCheckpoint::new(id, &self.files)?;
                 fresh.save_atomic(&checkpoint_path)?;
@@ -379,7 +441,13 @@ impl Inbound<'_> {
             }=>result,
         };
         if !matches!(result, Ok(Outcome::Done)) {
-            if matches!(result, Ok(Outcome::Cancelled(_)) | Ok(Outcome::Rejected(_))) {
+            if matches!(result, Ok(Outcome::Cancelled(_)) | Ok(Outcome::Rejected(_)))
+                || result.as_ref().is_err_and(|error| {
+                    error
+                        .chain()
+                        .any(|cause| cause.downcast_ref::<TerminalReceiveError>().is_some())
+                })
+            {
                 let _ = fs::remove_file(&checkpoint_path).await;
                 let _ = fs::remove_dir_all(&stage_path).await;
             }
@@ -521,7 +589,10 @@ impl Inbound<'_> {
                             .await
                             .context("不能创建接收文件")?;
                         handles.insert(index, file);
-                    } else if !handles.contains_key(&index) {
+                    }
+                    let handle = if let Some(handle) = handles.get_mut(&index) {
+                        handle
+                    } else {
                         let mut file = fs::OpenOptions::new()
                             .write(true)
                             .open(root.join(&f.relative_path))
@@ -530,9 +601,8 @@ impl Inbound<'_> {
                         file.seek(std::io::SeekFrom::Start(offsets[index]))
                             .await
                             .context("恢复文件无法定位")?;
-                        handles.insert(index, file);
-                    }
-                    let handle = handles.get_mut(&index).context("文件已关闭")?;
+                        handles.entry(index).or_insert(file)
+                    };
                     handle
                         .write_all(&data)
                         .await
@@ -577,6 +647,12 @@ fn remote_outcome(msg: Message, id: Uuid) -> Result<Outcome> {
         Message::Cancel {
             transfer_id,
             reason,
+        } if transfer_id == id && reason == SOURCE_ABORT_REASON => {
+            Err(anyhow::Error::new(TerminalReceiveError(reason)))
+        }
+        Message::Cancel {
+            transfer_id,
+            reason,
         } if transfer_id == id => Ok(Outcome::Cancelled(reason)),
         Message::Reject {
             transfer_id,
@@ -607,7 +683,6 @@ pub(super) async fn send(
             return send_once(inner, device, other, id, cancel, local, false).await;
         }
     };
-    let mut last = None;
     for attempt in 0..=5u32 {
         if cancel.is_cancelled() {
             return Ok(Outcome::Cancelled("已取消发送".into()));
@@ -626,14 +701,16 @@ pub(super) async fn send(
             Ok(outcome @ (Outcome::Done | Outcome::Cancelled(_) | Outcome::Rejected(_))) => {
                 return Ok(outcome)
             }
-            Err(error) if retryable && attempt < 5 => {
-                last = Some(error);
+            // Only transport failures reach the resume path. Authentication,
+            // manifest and source failures carry TerminalSendError and are
+            // returned immediately so a bad request cannot be replayed.
+            Err(error) if retryable && is_retryable(&error) && attempt < 5 => {
                 tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
             }
-            Err(error) => return Err(last.unwrap_or(error)),
+            Err(error) => return Err(error),
         }
     }
-    Err(last.unwrap_or_else(|| anyhow!("恢复连接失败")))
+    Err(anyhow!("恢复连接失败"))
 }
 
 async fn send_once(
@@ -650,13 +727,12 @@ async fn send_once(
         let (manifest, input) = match source {
             Source::Disk(paths, keep_folder) => {
                 let scan_cancel = cancel.clone();
-                (
-                    tokio::task::spawn_blocking(move || {
-                        Manifest::collect(paths, scan_cancel, keep_folder)
-                    })
-                    .await??,
-                    None,
-                )
+                let result = tokio::task::spawn_blocking(move || {
+                    Manifest::collect(paths, scan_cancel, keep_folder)
+                })
+                .await
+                .context("无法扫描发送文件")?;
+                (result.map_err(terminal)?, None)
             }
             Source::Stream(entries, total, rx) => (
                 Manifest {
@@ -709,10 +785,12 @@ async fn send_once(
         else {
             bail!("设备未响应")
         };
-        ensure!(
-            peer.is_nil() || peer == device.id,
-            "设备身份已变化，请重新选择"
-        );
+        // A successful TCP connection to a different device is a terminal
+        // selection error. Retrying it would replay the same offer to an
+        // endpoint the user did not choose.
+        if !peer.is_nil() && peer != device.id {
+            return Err(terminal(anyhow!("设备身份已变化，请重新选择")));
+        }
         write(
             &mut stream,
             &Message::PairRequest {
@@ -736,7 +814,9 @@ async fn send_once(
                 }
             );
         }
-        ensure!(paired, "配对失败，请核对对方的六位配对码");
+        if !paired {
+            return Err(terminal(anyhow!("配对失败，请核对对方的六位配对码")));
+        }
         let acknowledge = direct || (!peer.is_nil() && port != 0);
         Ok::<_, anyhow::Error>((manifest, stream, acknowledge, input))
     };
@@ -800,7 +880,9 @@ async fn send_once(
                 );
                 offsets
             }
-            Message::ResumeReject { reason, .. } => bail!("无法恢复传输：{reason}"),
+            Message::ResumeReject { reason, .. } => {
+                return Err(terminal(anyhow!("无法恢复传输：{reason}")))
+            }
             _ => bail!("接收端未返回恢复计划"),
         }
     } else {
@@ -808,10 +890,19 @@ async fn send_once(
     };
     let remote = control(&mut reader);
     tokio::pin!(remote);
+    let stream_source = input.is_some();
     let sent = tokio::select! {
         biased;
         msg=&mut remote=>return remote_outcome(msg?,id),
-        result=write_files(inner,&mut writer,id,manifest,cancel,input,offsets)=>result?,
+        result=write_files(inner,&mut writer,id,manifest,cancel,input,offsets)=>match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if stream_source {
+                    notify_cancel(&mut writer, id, SOURCE_ABORT_REASON).await;
+                }
+                return Err(error);
+            }
+        },
         // If the peer stops reading part-way through a frame, a Cancel frame
         // cannot be interleaved. Bound the wait and let EOF discard staging.
         _=async{cancel.cancelled().await;tokio::time::sleep(Duration::from_millis(800)).await;}=>{
@@ -842,10 +933,9 @@ async fn write_files(
     offsets: Vec<u64>,
 ) -> Result<Outcome> {
     let mut completed: u64 = offsets.iter().sum();
-    ensure!(
-        offsets.len() == manifest.entries.len(),
-        "恢复计划文件数量不匹配"
-    );
+    if offsets.len() != manifest.entries.len() {
+        return Err(terminal(anyhow!("恢复计划文件数量不匹配")));
+    }
     for (index, entry) in manifest.entries.iter().enumerate() {
         if cancel.is_cancelled() {
             notify_cancel(writer, id, "发送端已取消").await;
@@ -858,22 +948,24 @@ async fn write_files(
             Some(
                 fs::File::open(&manifest.sources[index])
                     .await
-                    .context("源文件无法打开")?,
+                    .map_err(|error| terminal(anyhow!("源文件无法打开：{error}")))?,
             )
         } else {
             None
         };
         let mut offset = offsets[index];
-        ensure!(offset <= entry.size, "恢复偏移超出文件大小");
-        if input.is_some() {
-            ensure!(offset == 0, "文档流无法从恢复偏移重放");
+        if offset > entry.size {
+            return Err(terminal(anyhow!("恢复偏移超出文件大小")));
+        }
+        if input.is_some() && offset != 0 {
+            return Err(terminal(anyhow!("文档流无法从恢复偏移重放")));
         }
         if offset > 0 && input.is_none() {
             file.as_mut()
-                .context("缺少恢复源文件")?
+                .ok_or_else(|| terminal(anyhow!("缺少恢复源文件")))?
                 .seek(std::io::SeekFrom::Start(offset))
                 .await
-                .context("源文件无法定位到恢复偏移")?;
+                .map_err(|error| terminal(anyhow!("源文件无法定位到恢复偏移：{error}")))?;
         }
         while offset < entry.size {
             if cancel.is_cancelled() {
@@ -888,10 +980,10 @@ async fn write_files(
             } else {
                 let mut bytes = vec![0; size];
                 file.as_mut()
-                    .context("缺少源文件")?
+                    .ok_or_else(|| terminal(anyhow!("缺少源文件")))?
                     .read_exact(&mut bytes)
                     .await
-                    .context("源文件已改变或读取失败")?;
+                    .map_err(|error| terminal(anyhow!("源文件已改变或读取失败：{error}")))?;
                 bytes
             };
             offset += size as u64;
@@ -918,10 +1010,14 @@ async fn write_files(
             );
         }
         if let Some(file) = file {
-            ensure!(
-                file.metadata().await?.len() == entry.size,
-                "发送期间文件大小发生变化"
-            );
+            let size = file
+                .metadata()
+                .await
+                .map_err(|error| terminal(anyhow!("无法检查源文件：{error}")))?
+                .len();
+            if size != entry.size {
+                return Err(terminal(anyhow!("发送期间文件大小发生变化")));
+            }
         }
     }
     // EOF alone is not success. Both SAF and multipart must verify the full

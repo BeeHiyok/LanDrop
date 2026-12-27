@@ -188,6 +188,15 @@ pub enum ServicePhase {
     Stopping,
     Stopped,
 }
+
+/// The desktop polls these fields on every repaint, including window moves.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiscoveryStatus {
+    pub generation: u64,
+    pub udp_failed: bool,
+    pub has_adapter: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct NetworkStatus {
     pub config: NetworkConfig,
@@ -486,6 +495,14 @@ impl Default for Bindings {
     }
 }
 impl Core {
+    pub fn discovery_status(&self) -> DiscoveryStatus {
+        let view = self.inner.net.view.lock();
+        DiscoveryStatus {
+            generation: view.generation,
+            udp_failed: !view.udp_error.is_empty(),
+            has_adapter: !view.selected.is_empty(),
+        }
+    }
     pub fn network_status(&self) -> NetworkStatus {
         let mut view = self.inner.net.view.lock().clone();
         view.active = self.inner.active.lock().len();
@@ -816,6 +833,10 @@ mod tests {
         let status = c.network_status();
         assert_eq!(status.phase, ServicePhase::Degraded);
         assert!(status.udp_error.contains("UDP") && status.udp_error.contains("占用"));
+        let degraded = c.discovery_status();
+        assert_eq!(degraded.generation, status.generation);
+        assert!(degraded.udp_failed);
+        assert!(!degraded.has_adapter);
         #[cfg(windows)]
         assert!(
             status.udp_error.contains(&std::process::id().to_string()),
@@ -828,6 +849,9 @@ mod tests {
         let mut cfg = c.network_config();
         c.apply_network(cfg.clone()).unwrap();
         assert_eq!(c.network_status().udp.unwrap().port(), occupied);
+        let recovered = c.discovery_status();
+        assert_ne!(recovered.generation, degraded.generation);
+        assert!(!recovered.udp_failed);
         assert_eq!(local(&c), tcp);
         for _ in 0..8 {
             c.check_network(&cfg).unwrap();

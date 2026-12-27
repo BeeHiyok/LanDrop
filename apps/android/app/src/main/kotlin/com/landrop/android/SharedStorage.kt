@@ -25,9 +25,19 @@ internal fun receiveRoot(context: Context): java.io.File {
     else context.filesDir.resolve("downloads")
 }
 
-internal fun sharedStorageSettings(context: Context) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        val uri = Uri.parse("package:${context.packageName}")
-        context.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, uri))
+internal fun openSharedStorageSettings(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+
+    fun tryOpen(intent: Intent): Boolean = try {
+        // DropModel launches settings from the Application context.
+        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    } catch (_: RuntimeException) {
+        // Some devices omit or restrict the per-app settings page.
+        false
     }
+
+    val uri = Uri.fromParts("package", context.packageName, null)
+    return tryOpen(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, uri)) ||
+        tryOpen(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
 }
